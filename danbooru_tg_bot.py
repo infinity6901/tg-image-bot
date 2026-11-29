@@ -71,6 +71,10 @@ Setup
      RUN_MODE=                    # "loop" = behave like --loop when started with no arguments (for hosts
                                   # whose start command cannot be edited). Default: one batch, then exit.
      MAX_MB=10                    # skip files bigger than this (Telegram photo hard limit: 10)
+     SELF_UPDATE=0                # 1 = on start (and every SELF_UPDATE_HOURS) download the newest script
+                                  # from GitHub, replace this file and restart. For hosts without git.
+     SELF_UPDATE_HOURS=6          # how often --loop re-checks for a new version (0 = only at start)
+     SELF_UPDATE_URL=             # default: the main branch of infinity6901/tg-image-bot (raw file)
      DANBOORU_LOGIN= / DANBOORU_API_KEY=    # optional, only if Danbooru rate-limits/blocks you
      DATA_DIR=./data              # put this on a persistent volume if your host has one
      PORT=                        # if set, serves a tiny "ok" page (hosts that need an open
@@ -1410,6 +1414,54 @@ class _Health(BaseHTTPRequestHandler):
         pass
 
 
+SELF_UPDATE_URL_DEFAULT = "https://raw.githubusercontent.com/infinity6901/tg-image-bot/main/danbooru_tg_bot.py"
+
+
+def _env_on(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def self_update() -> str:
+    """Download the newest script and replace this file. Returns 'updated', 'current' or 'failed'.
+
+    Safe by design: the download must look like this script and must compile, the old file is
+    kept as <name>.py.bak, and any problem simply leaves the current version in place.
+    """
+    url = (os.environ.get("SELF_UPDATE_URL") or SELF_UPDATE_URL_DEFAULT).strip()
+    me = Path(__file__).resolve()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read(5 * 1024 * 1024 + 1)
+        if len(raw) > 5 * 1024 * 1024:
+            raise ValueError("download is unexpectedly large")
+        text = raw.decode("utf-8").replace("\r\n", "\n")
+        if "def main(" not in text or "danbooru-tg-bot" not in text:
+            raise ValueError("download does not look like this script")
+        compile(text, str(me), "exec")                       # refuse files with syntax errors
+        if text == me.read_text(encoding="utf-8").replace("\r\n", "\n"):
+            return "current"
+        tmp = me.with_name(me.name + ".new")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        shutil.copy2(me, me.with_name(me.name + ".bak"))     # one-step rollback if ever needed
+        os.replace(tmp, me)
+        return "updated"
+    except Exception as exc:
+        log(f"[WARN] self-update skipped: {exc}")
+        return "failed"
+
+
+def restart_self() -> None:
+    """Re-run this (just updated) script with the same arguments."""
+    log("[INFO] new version installed, restarting...")
+    os.environ["_DTG_RESTARTED"] = "1"                       # no second update check at startup
+    try:
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())] + sys.argv[1:])
+    except OSError as exc:
+        log(f"[WARN] could not restart ({exc}); the new version will be used at the next start")
+
+
 def start_health_server(port: int) -> None:
     server = HTTPServer(("0.0.0.0", port), _Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -1422,6 +1474,7 @@ def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
     interval = cfg.interval * 60
     next_run = time.time()
     log(f"[INFO] loop started: {cfg.count} image(s) every {cfg.interval} min")
+    last_update_check = time.time()
     while not STOP.is_set():
         try:
             n = run_once(cfg, hist)
@@ -1430,6 +1483,11 @@ def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
             log(f"[ERROR] batch failed: {exc}")
         if state is not None and not STOP.is_set():
             run_extras(cfg, hist, state)
+        hours = env_float("SELF_UPDATE_HOURS", 6)
+        if _env_on("SELF_UPDATE") and hours > 0 and time.time() - last_update_check >= hours * 3600:
+            last_update_check = time.time()
+            if self_update() == "updated":
+                restart_self()
         next_run += interval
         now = time.time()
         if next_run <= now:                            # fell behind (e.g. host slept): don't burst
@@ -1441,6 +1499,9 @@ def main() -> int:
     load_env_file(Path(__file__).resolve().parent / ".env")
     if hasattr(time, "tzset"):
         time.tzset()                                  # pick up TZ=... that came from the .env file
+    if _env_on("SELF_UPDATE") and not os.environ.get("_DTG_RESTARTED"):
+        if self_update() == "updated":
+            restart_self()
     ap = argparse.ArgumentParser(description="Hourly random Genshin image poster for Telegram")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="post one batch now and exit (default)")

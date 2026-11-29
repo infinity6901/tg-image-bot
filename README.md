@@ -147,3 +147,17 @@ If the panel runs `python danbooru_tg_bot.py` with no arguments and has no place
 3. Set `TZ` (e.g. `Asia/Kolkata`) in the same file for local log times.
 
 `.env` is git-ignored, so `git pull` on start never overwrites it, and `data/` (history, cache) stays on the server's disk.
+
+### Hosts without git: self-update (`SELF_UPDATE=1`)
+
+Panels whose "Auto update" only works when a `.git` folder exists (for example when the install step doesn't clone
+the repo) can't pull new code. With `SELF_UPDATE=1` in `.env` the bot updates itself using only Python's standard library:
+
+- **At every start**, and then every `SELF_UPDATE_HOURS` (default 6, `0` = start only) while `--loop` runs, it downloads
+  the newest `danbooru_tg_bot.py` from this repo's `main` branch, replaces its own file, and restarts itself.
+- **Safe by design:** the download must look like this script and must compile, the previous file is kept as
+  `danbooru_tg_bot.py.bak` (rename it back to roll back), and any problem (no network, bad file) just keeps the current version.
+- **`SELF_UPDATE_URL`** points it somewhere else, e.g. a fork, or a tag/commit URL to freeze a version.
+- **Trust:** it runs whatever is on that URL. Only enable it if nobody but you can push to the repo (use 2FA on GitHub).
+- Settings in `.env` are re-read after every update, so new options just work. Upload the script by hand **once** to
+  get the first version that contains this feature; after that it keeps itself current.
