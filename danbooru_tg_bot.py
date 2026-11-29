@@ -1,0 +1,741 @@
+#!/usr/bin/env python3
+r"""
+Danbooru -> Telegram hourly poster (low-resource edition)
+=========================================================
+
+Every INTERVAL_MINUTES (default 60) it picks IMAGES_PER_RUN (default 5) DIFFERENT random
+Genshin Impact characters, grabs one fresh image of each from Danbooru, posts them to a
+Telegram chat/channel through your bot as one album, then deletes the files. A small JSON
+file remembers what was already sent so nothing is ever posted twice.
+
+Built for tiny free hosts:
+  * Python 3.8+ standard library only (no pip install, no Pillow, no tqdm).
+  * Downloads and uploads are streamed in 64 KB chunks, so RAM use stays small.
+  * Disk use is a few MB at most: temp files are removed right after sending (and any
+    leftovers from a crashed run are wiped at the next start). The only thing kept is
+    data/history.json (~15 bytes per image) and a small data/characters.json cache.
+
+Setup
+-----
+1. Talk to @BotFather, send /newbot, copy the token.
+2. For a channel: add the bot as an ADMIN of the channel with "Post messages" permission.
+   For a private chat: send the bot any message first, then use your numeric user id.
+3. Set environment variables (or put them in a `.env` file next to this script):
+
+     TELEGRAM_BOT_TOKEN=123456:ABC...
+     TELEGRAM_CHAT_ID=@mychannel            # or -1001234567890, or your user id
+
+   Optional (defaults in brackets):
+     IMAGES_PER_RUN=5             INTERVAL_MINUTES=60
+     RATING=g                     # g,s,q,e or comma list like g,s; "any" = no filter. [g = SFW]
+     SEND_AS=photo                # photo = compressed preview, fast; document = original file
+     MIN_SCORE=5                  MIN_POSTS=500   # skip characters with fewer posts than this
+     REQUIRE_TAGS=solo            # every picked post must have all of these tags
+     EXCLUDE_TAGS=ai-generated,ai-assisted,comic,4koma,3koma,2koma
+     CHARACTERS=                  # comma list to restrict/override, e.g. "furina,hu tao,xiao"
+     MAX_MB=10                    # skip files bigger than this (Telegram photo hard limit: 10)
+     DANBOORU_LOGIN= / DANBOORU_API_KEY=    # optional, only if Danbooru rate-limits/blocks you
+     DATA_DIR=./data              # put this on a persistent volume if your host has one
+     PORT=                        # if set, serves a tiny "ok" page (hosts that need an open
+                                  # port / uptime pingers). Hosts that inject PORT work as-is.
+
+Run
+---
+  python danbooru_tg_bot.py --check      # verify token, chat access and Danbooru reachability
+  python danbooru_tg_bot.py --dry-run    # pick + download, but do not send or record anything
+  python danbooru_tg_bot.py --once       # one batch now, then exit  (use with cron / schedulers)
+  python danbooru_tg_bot.py --loop       # run forever, one batch every INTERVAL_MINUTES
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import base64
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Set, Tuple
+
+# --------------------------------------------------------------------------------------
+# Character data (resolved to Danbooru tags, then validated against the live API)
+# --------------------------------------------------------------------------------------
+
+GENSHIN_NAMES: List[str] = [
+    "Aino", "Albedo", "Alhaitham", "Aloy", "Alyosha", "Amber", "Arataki Itto", "Arlecchino",
+    "Baizhu", "Barbara", "Beidou", "Bennett", "Candace", "Charlotte", "Chasca", "Chevreuse",
+    "Chiori", "Chongyun", "Citlali", "Clorinde", "Collei", "Columbina", "Cyno", "Dahlia",
+    "Dehya", "Diluc", "Diona", "Dori", "Durin", "Emilie", "Escoffier", "Eula", "Faruzan",
+    "Fischl", "Flins", "Freminet", "Furina", "Gaming", "Ganyu", "Gorou", "Hu Tao", "Iansan",
+    "Ifa", "Illuga", "Ineffa", "Jahoda", "Jean", "Kachina", "Kaedehara Kazuha", "Kaeya",
+    "Kamisato Ayaka", "Kamisato Ayato", "Kaveh", "Keqing", "Kinich", "Kirara", "Klee",
+    "Kujou Sara", "Kuki Shinobu", "Lan Yan", "Lauma", "Layla", "Linnea", "Lisa", "Lohen",
+    "Lynette", "Lyney", "Mavuika", "Mika", "Mitya", "Mona", "Mualani", "Nahida", "Navia",
+    "Nefer", "Neuvillette", "Nicole", "Nilou", "Ningguang", "Noelle", "Odette", "Ororon",
+    "Prune", "Qiqi", "Raiden Shogun", "Razor", "Rosaria", "Sandrone", "Sangonomiya Kokomi",
+    "Sayu", "Sethos", "Shenhe", "Shikanoin Heizou", "Sigewinne", "Skirk", "Sucrose",
+    "Tartaglia", "Thoma", "Tighnari", "Aether", "Lumine", "Valeriy", "Varesa", "Varka",
+    "Venti", "Vesna", "Vodyanitsa", "Wanderer", "Wriothesley", "Xiangling", "Xianyun",
+    "Xiao", "Xilonen", "Xingqiu", "Xinyan", "Yae Miko", "Yanfei", "Yaoyao", "Yelan",
+    "Yoimiya", "Yumemizuki Mizuki", "Yun Jin", "Zhongli", "Zibai",
+    "Dainsleif", "Dottore", "Guizhong", "Katheryne", "Paimon", "Pantalone", "Pierro",
+    "Pulcinella", "Signora", "Tsaritsa", "Capitano", "Sandrone",
+]
+
+# Names whose Danbooru tag is NOT simply "<name>_(genshin_impact)".
+SPECIAL_TAGS: Dict[str, str] = {
+    "raiden shogun": "raiden_shogun", "yae miko": "yae_miko",
+    "kamisato ayaka": "kamisato_ayaka", "kamisato ayato": "kamisato_ayato",
+    "kaedehara kazuha": "kaedehara_kazuha", "sangonomiya kokomi": "sangonomiya_kokomi",
+    "arataki itto": "arataki_itto", "shikanoin heizou": "shikanoin_heizou",
+    "kujou sara": "kujou_sara", "kuki shinobu": "kuki_shinobu",
+    "yumemizuki mizuki": "yumemizuki_mizuki",
+    "tsaritsa": "anastasya_(genshin_impact)", "capitano": "il_capitano_(genshin_impact)",
+    "kokomi": "sangonomiya_kokomi", "ayaka": "kamisato_ayaka", "kazuha": "kaedehara_kazuha",
+    "raiden": "raiden_shogun", "ei": "raiden_shogun", "childe": "tartaglia_(genshin_impact)",
+    "scaramouche": "wanderer_(genshin_impact)",
+}
+
+# Used only if the Danbooru tag lookup fails and there is no cache yet.
+FALLBACK_TAGS: List[str] = [
+    "furina_(genshin_impact)", "raiden_shogun", "hu_tao_(genshin_impact)", "ganyu_(genshin_impact)",
+    "nahida_(genshin_impact)", "keqing_(genshin_impact)", "zhongli_(genshin_impact)",
+    "xiao_(genshin_impact)", "kamisato_ayaka", "yae_miko", "klee_(genshin_impact)",
+    "venti_(genshin_impact)", "nilou_(genshin_impact)", "yelan_(genshin_impact)",
+    "sangonomiya_kokomi", "mona_(genshin_impact)", "eula_(genshin_impact)",
+    "shenhe_(genshin_impact)", "lumine_(genshin_impact)", "navia_(genshin_impact)",
+    "arlecchino_(genshin_impact)", "clorinde_(genshin_impact)", "wanderer_(genshin_impact)",
+    "kaedehara_kazuha", "mualani_(genshin_impact)", "xianyun_(genshin_impact)",
+]
+
+POST_FIELDS = (
+    "id,md5,file_ext,file_size,file_url,large_file_url,image_width,image_height,"
+    "rating,score,tag_string,tag_string_artist,is_deleted,is_banned"
+)
+IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
+UA = "danbooru-tg-bot/1.0 (+personal hobby bot)"
+STOP = threading.Event()
+
+
+# --------------------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------------------
+
+def log(msg: str) -> None:
+    secret = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    if secret:
+        msg = msg.replace(secret, "***")
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def load_env_file(path: Path) -> None:
+    """Minimal .env loader (KEY=VALUE, # comments, optional quotes). Real env vars win."""
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key, val = key.strip(), val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+            val = val[1:-1]
+        else:
+            val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+def env_int(name: str, default: int, lo: int = 0, hi: int = 10**9) -> int:
+    try:
+        return max(lo, min(hi, int(os.environ.get(name, "").strip() or default)))
+    except ValueError:
+        return default
+
+
+def env_list(name: str, default: str) -> List[str]:
+    raw = os.environ.get(name)
+    raw = default if raw is None else raw
+    return [t.strip().lower() for t in re.split(r"[,\s]+", raw) if t.strip()]
+
+
+class Config:
+    def __init__(self) -> None:
+        e = os.environ.get
+        self.token = (e("TELEGRAM_BOT_TOKEN") or "").strip()
+        self.chat_id = (e("TELEGRAM_CHAT_ID") or "").strip()
+        self.count = env_int("IMAGES_PER_RUN", 5, 1, 10)
+        self.interval = env_int("INTERVAL_MINUTES", 60, 1, 24 * 60)
+        self.send_as = (e("SEND_AS") or "photo").strip().lower()
+        if self.send_as not in ("photo", "document"):
+            self.send_as = "photo"
+        rating = (e("RATING") or "g").strip().lower()
+        self.ratings: List[str] = [] if rating in ("", "any", "all") else \
+            [r for r in re.split(r"[,\s]+", rating) if r in ("g", "s", "q", "e")]
+        self.min_score = env_int("MIN_SCORE", 5, -1000)
+        self.min_posts = env_int("MIN_POSTS", 500)
+        self.require = set(env_list("REQUIRE_TAGS", "solo"))
+        self.exclude = set(env_list("EXCLUDE_TAGS", "ai-generated,ai-assisted,comic,4koma,3koma,2koma"))
+        self.only_chars = [c.strip() for c in (e("CHARACTERS") or "").split(",") if c.strip()]
+        self.max_bytes = int(float(e("MAX_MB") or 10) * 1024 * 1024)
+        if self.send_as == "photo":
+            self.max_bytes = min(self.max_bytes, 10 * 1024 * 1024)  # Telegram's photo limit
+        self.login = (e("DANBOORU_LOGIN") or "").strip()
+        self.api_key = (e("DANBOORU_API_KEY") or "").strip()
+        self.data_dir = Path(e("DATA_DIR") or Path(__file__).resolve().parent / "data")
+        self.danbooru = (e("DANBOORU_URL") or "https://danbooru.donmai.us").rstrip("/")
+        self.tg_api = (e("TELEGRAM_API") or "https://api.telegram.org").rstrip("/")
+        self.port = env_int("PORT", 0, 0, 65535)
+        self.max_attempts = self.count * 6  # character tries per batch before giving up
+
+    def check_telegram(self) -> None:
+        if not self.token or not self.chat_id:
+            sys.exit("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (env vars or .env file).")
+
+
+# --------------------------------------------------------------------------------------
+# HTTP (stdlib only, retries, streaming)
+# --------------------------------------------------------------------------------------
+
+class TooBig(Exception):
+    pass
+
+
+class TelegramError(Exception):
+    def __init__(self, code: int, desc: str) -> None:
+        super().__init__(f"Telegram error {code}: {desc}")
+        self.code = code
+        self.desc = desc
+
+
+def _danbooru_headers(cfg: Config, accept: str = "application/json") -> Dict[str, str]:
+    h = {"User-Agent": UA, "Accept": accept, "Referer": cfg.danbooru + "/"}
+    if cfg.login and cfg.api_key:
+        h["Authorization"] = "Basic " + base64.b64encode(f"{cfg.login}:{cfg.api_key}".encode()).decode()
+    return h
+
+
+def dan_get_json(cfg: Config, path: str, params: Dict[str, str], retries: int = 3):
+    url = f"{cfg.danbooru}/{path}?{urllib.parse.urlencode(params)}"
+    last: Optional[Exception] = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers=_danbooru_headers(cfg))
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            last = exc
+            if exc.code not in (429, 500, 502, 503, 504):
+                break
+            wait = int(exc.headers.get("Retry-After", "0") or 0) or 3 * (attempt + 1)
+            time.sleep(min(wait, 30))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            last = exc
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"Danbooru request failed ({path}): {last}")
+
+
+def download_file(cfg: Config, url: str, dest: Path, max_bytes: int, retries: int = 2) -> None:
+    """Stream `url` to `dest`; verifies size cap, completeness and image magic bytes."""
+    last: Optional[Exception] = None
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=_danbooru_headers(cfg, "image/*,*/*"))
+            with urllib.request.urlopen(req, timeout=60) as r:
+                declared = r.headers.get("Content-Length")
+                if declared and int(declared) > max_bytes:
+                    raise TooBig(f"{int(declared) / 1048576:.1f} MB")
+                total = 0
+                with open(dest, "wb") as f:
+                    while True:
+                        chunk = r.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise TooBig(f">{max_bytes / 1048576:.0f} MB")
+                        f.write(chunk)
+                if declared and total != int(declared):
+                    raise IOError(f"truncated download ({total}/{declared} bytes)")
+            with open(dest, "rb") as f:
+                head = f.read(12)
+            ok = head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n" or \
+                (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+            if not ok:
+                raise IOError("response is not a JPEG/PNG/WEBP image")
+            return
+        except TooBig:
+            dest.unlink(missing_ok=True)
+            raise
+        except urllib.error.HTTPError as exc:
+            last = exc
+            if exc.code not in (429, 500, 502, 503, 504):
+                break
+            time.sleep(3 * (attempt + 1))
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last = exc
+            time.sleep(2 * (attempt + 1))
+    dest.unlink(missing_ok=True)
+    raise RuntimeError(f"download failed: {last}")
+
+
+# --------------------------------------------------------------------------------------
+# Telegram (multipart streamed from disk)
+# --------------------------------------------------------------------------------------
+
+def _multipart(fields: Dict[str, str], files: List[Tuple[str, str, Path]]):
+    boundary = "----dtg" + uuid.uuid4().hex
+    parts: List[object] = []
+    for k, v in fields.items():
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8")
+        )
+    for field, filename, path in files:
+        parts.append(
+            (f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
+             f"Content-Type: application/octet-stream\r\n\r\n").encode("utf-8")
+        )
+        parts.append(path)
+        parts.append(b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    length = sum(len(p) if isinstance(p, bytes) else p.stat().st_size for p in parts)  # type: ignore[arg-type]
+
+    def gen() -> Iterator[bytes]:
+        for p in parts:
+            if isinstance(p, bytes):
+                yield p
+            else:
+                with open(p, "rb") as fh:  # type: ignore[arg-type]
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        yield chunk
+
+    return gen, length, boundary
+
+
+def tg_call(cfg: Config, method: str, fields: Dict[str, str],
+            files: Optional[List[Tuple[str, str, Path]]] = None):
+    url = f"{cfg.tg_api}/bot{cfg.token}/{method}"
+    last_err: Optional[TelegramError] = None
+    for attempt in range(4):
+        if files:
+            gen, length, boundary = _multipart(fields, files)
+            body: object = gen()
+            headers = {"Content-Type": f"multipart/form-data; boundary={boundary}",
+                       "Content-Length": str(length)}
+        else:
+            body = urllib.parse.urlencode(fields).encode()
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        headers["User-Agent"] = UA
+        try:
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")  # type: ignore[arg-type]
+            with urllib.request.urlopen(req, timeout=180) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                resp = json.loads(exc.read().decode("utf-8"))
+            except Exception:
+                resp = {"ok": False, "error_code": exc.code, "description": f"HTTP {exc.code}"}
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_err = TelegramError(0, f"network error: {exc}")
+            time.sleep(3 * (attempt + 1))
+            continue
+        if resp.get("ok"):
+            return resp.get("result")
+        code = int(resp.get("error_code") or 0)
+        desc = str(resp.get("description") or "unknown error")
+        last_err = TelegramError(code, desc)
+        if code == 429:
+            time.sleep(min(int((resp.get("parameters") or {}).get("retry_after", 5)) + 1, 60))
+            continue
+        if code >= 500:
+            time.sleep(3 * (attempt + 1))
+            continue
+        raise last_err  # 4xx: retrying will not help
+    raise last_err or TelegramError(0, "failed")
+
+
+# --------------------------------------------------------------------------------------
+# History (what was already sent)
+# --------------------------------------------------------------------------------------
+
+class History:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.ids: Set[int] = set()
+        self.md5: Set[str] = set()
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.ids = {int(i) for i in data.get("ids", [])}
+                self.md5 = {str(m) for m in data.get("md5", [])}
+            except Exception as exc:
+                backup = path.with_suffix(".corrupt")
+                shutil.copy2(path, backup)
+                log(f"[WARN] history file unreadable ({exc}); kept a copy at {backup.name}, starting fresh")
+
+    def seen(self, post_id: int, md5: str) -> bool:
+        return post_id in self.ids or (bool(md5) and md5 in self.md5)
+
+    def add(self, post_id: int, md5: str) -> None:
+        self.ids.add(post_id)
+        if md5:
+            self.md5.add(md5)
+        self._save()
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"ids": sorted(self.ids), "md5": sorted(self.md5)},
+                                  separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+
+# --------------------------------------------------------------------------------------
+# Characters
+# --------------------------------------------------------------------------------------
+
+def name_to_tag(name: str) -> str:
+    low = name.strip().lower()
+    if "(" in low or "_" in low:            # already a tag
+        return low.replace(" ", "_")
+    if low in SPECIAL_TAGS:
+        return SPECIAL_TAGS[low]
+    return f"{low.replace(' ', '_')}_(genshin_impact)"
+
+
+def get_characters(cfg: Config) -> List[str]:
+    """Danbooru tags of characters to pick from. Validated live and cached for 7 days."""
+    names = cfg.only_chars or GENSHIN_NAMES
+    candidates = sorted({name_to_tag(n) for n in names})
+    cache = cfg.data_dir / "characters.json"
+    key = {"min_posts": cfg.min_posts, "names": candidates}
+    try:
+        c = json.loads(cache.read_text(encoding="utf-8"))
+        if c.get("key") == key and time.time() - c.get("ts", 0) < 7 * 86400 and c.get("tags"):
+            return list(c["tags"])
+    except Exception:
+        pass
+
+    good: List[str] = []
+    dropped: List[str] = []
+    try:
+        for i in range(0, len(candidates), 60):
+            chunk = candidates[i:i + 60]
+            rows = dan_get_json(cfg, "tags.json", {
+                "search[name_comma]": ",".join(chunk), "limit": "100", "only": "name,post_count",
+            })
+            have = {r["name"]: int(r.get("post_count") or 0) for r in rows if isinstance(r, dict) and "name" in r}
+            for tag in chunk:
+                (good if have.get(tag, 0) >= cfg.min_posts else dropped).append(tag)
+            time.sleep(1)
+    except Exception as exc:
+        log(f"[WARN] could not validate character tags ({exc})")
+        return candidates if cfg.only_chars else list(FALLBACK_TAGS)
+
+    if dropped:
+        log(f"[INFO] skipped {len(dropped)} tag(s) with no/too few posts: {', '.join(dropped[:12])}"
+            f"{' ...' if len(dropped) > 12 else ''}")
+    if not good:
+        return list(FALLBACK_TAGS)
+    try:
+        cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"ts": time.time(), "key": key, "tags": good}), encoding="utf-8")
+    except OSError:
+        pass
+    log(f"[INFO] {len(good)} characters available")
+    return good
+
+
+def pretty_name(tag: str) -> str:
+    return tag.rsplit("_(", 1)[0].replace("_", " ").title()
+
+
+# --------------------------------------------------------------------------------------
+# Picking posts
+# --------------------------------------------------------------------------------------
+
+def fetch_random_posts(cfg: Config, char_tag: str) -> List[dict]:
+    tags = char_tag
+    if cfg.ratings:
+        tags += " rating:" + ",".join(cfg.ratings)   # 2 tags total: fine for free accounts
+    rows = dan_get_json(cfg, "posts.json", {
+        "tags": tags, "limit": "40", "random": "true", "only": POST_FIELDS,
+    })
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def choose_variant(cfg: Config, post: dict) -> Optional[Tuple[str, str]]:
+    """Return (url, ext) of the file to send, or None if the post is unsuitable."""
+    if post.get("is_deleted") or post.get("is_banned"):
+        return None
+    if str(post.get("file_ext", "")).lower() not in IMAGE_EXTS:
+        return None
+    orig = post.get("file_url") or ""
+    large = post.get("large_file_url") or ""
+    w, h = int(post.get("image_width") or 0), int(post.get("image_height") or 0)
+    if not (orig or large) or not w or not h:
+        return None
+    if cfg.send_as == "photo":
+        if max(w, h) / max(1, min(w, h)) > 20:
+            return None                                   # Telegram rejects extreme aspect ratios
+        url = large or orig
+        if url == orig and w + h > 10000:
+            return None                                   # Telegram photo dimension limit
+    else:
+        size = int(post.get("file_size") or 0)
+        url = orig if (orig and (not size or size <= cfg.max_bytes)) else (large or orig)
+    ext = Path(urllib.parse.urlparse(url).path).suffix.lstrip(".").lower()
+    return (url, ext) if ext in IMAGE_EXTS else None
+
+
+def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict) -> bool:
+    pid = int(post.get("id") or 0)
+    if not pid or pid in claimed or hist.seen(pid, str(post.get("md5") or "")):
+        return False
+    if cfg.ratings and post.get("rating") not in cfg.ratings:
+        return False
+    if int(post.get("score") or 0) < cfg.min_score:
+        return False
+    tags = set(str(post.get("tag_string") or "").lower().split())
+    if not cfg.require <= tags or (cfg.exclude & tags):
+        return False
+    return True
+
+
+class Picked:
+    def __init__(self, post: dict, char_tag: str, path: Path, ext: str) -> None:
+        self.post, self.char_tag, self.path, self.ext = post, char_tag, path, ext
+
+    @property
+    def pid(self) -> int:
+        return int(self.post["id"])
+
+    @property
+    def md5(self) -> str:
+        return str(self.post.get("md5") or "")
+
+    def caption(self, cfg: Config) -> str:
+        link = f'<a href="{cfg.danbooru}/posts/{self.pid}">{html.escape(pretty_name(self.char_tag))}</a>'
+        artists = [a for a in str(self.post.get("tag_string_artist") or "").split() if a][:2]
+        credit = f" · art by {html.escape(', '.join(a.replace('_', ' ') for a in artists))}" if artists else ""
+        return link + credit
+
+
+# --------------------------------------------------------------------------------------
+# One batch
+# --------------------------------------------------------------------------------------
+
+def send_batch(cfg: Config, hist: History, items: List[Picked]) -> int:
+    """Send items to Telegram (album, falling back to one-by-one). Returns number delivered."""
+    kind = "photo" if cfg.send_as == "photo" else "document"
+    sent = 0
+    if len(items) >= 2:
+        media, files = [], []
+        for i, it in enumerate(items):
+            media.append({"type": kind, "media": f"attach://f{i}", "caption": it.caption(cfg), "parse_mode": "HTML"})
+            files.append((f"f{i}", f"{it.pid}.{it.ext}", it.path))
+        try:
+            tg_call(cfg, "sendMediaGroup", {"chat_id": cfg.chat_id, "media": json.dumps(media)}, files)
+            for it in items:
+                hist.add(it.pid, it.md5)
+            return len(items)
+        except TelegramError as exc:
+            log(f"[WARN] album failed ({exc.desc}); sending one by one")
+    for it in items:
+        try:
+            tg_call(cfg, "send" + kind.capitalize(), {
+                "chat_id": cfg.chat_id, "caption": it.caption(cfg), "parse_mode": "HTML",
+            }, [(kind, f"{it.pid}.{it.ext}", it.path)])
+            hist.add(it.pid, it.md5)
+            sent += 1
+        except TelegramError as exc:
+            if 400 <= exc.code < 500 and exc.code != 429:
+                log(f"[WARN] post {it.pid} rejected by Telegram ({exc.desc}); won't retry it")
+                hist.add(it.pid, it.md5)            # permanently bad -> don't try again
+            else:
+                log(f"[WARN] post {it.pid} not sent: {exc}")
+    return sent
+
+
+def run_once(cfg: Config, hist: History, dry_run: bool = False) -> int:
+    tmp_root = cfg.data_dir / "tmp"
+    shutil.rmtree(tmp_root, ignore_errors=True)      # wipe leftovers of any crashed run
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    picked: List[Picked] = []
+    try:
+        chars = get_characters(cfg)
+        if not chars:
+            log("[ERROR] no characters available")
+            return 0
+        random.shuffle(chars)
+        claimed: Set[int] = set()
+        attempts = 0
+        queue = list(chars)
+        while len(picked) < cfg.count and attempts < cfg.max_attempts and not STOP.is_set():
+            if not queue:
+                queue = list(chars)
+                random.shuffle(queue)
+            tag = queue.pop()
+            if any(p.char_tag == tag for p in picked):
+                continue                              # different character for every image
+            attempts += 1
+            try:
+                posts = fetch_random_posts(cfg, tag)
+            except Exception as exc:
+                log(f"[WARN] {exc}")
+                time.sleep(2)
+                continue
+            random.shuffle(posts)
+            for post in posts:
+                if not post_is_acceptable(cfg, hist, claimed, post):
+                    continue
+                variant = choose_variant(cfg, post)
+                if not variant:
+                    continue
+                url, ext = variant
+                dest = tmp_root / f"{int(post['id'])}.{ext}"
+                try:
+                    download_file(cfg, url, dest, cfg.max_bytes)
+                except TooBig as exc:
+                    log(f"[SKIP] post {post['id']} too large ({exc})")
+                    continue
+                except Exception as exc:
+                    log(f"[WARN] post {post['id']}: {exc}")
+                    continue
+                claimed.add(int(post["id"]))
+                picked.append(Picked(post, tag, dest, ext))
+                log(f"[PICK] {pretty_name(tag)} -> post {post['id']} ({dest.stat().st_size // 1024} KB)")
+                break
+            time.sleep(1)                             # be polite to Danbooru
+
+        if not picked:
+            log("[WARN] nothing new to send this round")
+            return 0
+        if dry_run:
+            log(f"[DRY-RUN] would send {len(picked)} image(s); nothing sent or recorded")
+            return len(picked)
+        n = send_batch(cfg, hist, picked)
+        log(f"[DONE] sent {n}/{len(picked)} image(s) to Telegram")
+        return n
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)   # always free the disk
+
+
+# --------------------------------------------------------------------------------------
+# Checks, health endpoint, scheduler
+# --------------------------------------------------------------------------------------
+
+def run_check(cfg: Config) -> int:
+    cfg.check_telegram()
+    ok = True
+    try:
+        me = tg_call(cfg, "getMe", {})
+        log(f"[OK] bot @{me.get('username')} authenticated")
+        chat = tg_call(cfg, "getChat", {"chat_id": cfg.chat_id})
+        log(f"[OK] chat found: {chat.get('title') or chat.get('username') or chat.get('first_name')} ({chat.get('type')})")
+        if chat.get("type") in ("channel", "supergroup", "group"):
+            m = tg_call(cfg, "getChatMember", {"chat_id": cfg.chat_id, "user_id": str(me["id"])})
+            if m.get("status") not in ("administrator", "creator"):
+                log("[FAIL] the bot is not an admin of that chat (channels need admin + 'Post messages')")
+                ok = False
+            else:
+                log(f"[OK] bot is {m.get('status')} in the chat")
+    except Exception as exc:
+        log(f"[FAIL] Telegram: {exc}")
+        ok = False
+    try:
+        rows = dan_get_json(cfg, "posts.json", {"tags": "genshin_impact", "limit": "1", "only": "id"})
+        log(f"[OK] Danbooru reachable ({len(rows)} test post)")
+    except Exception as exc:
+        log(f"[FAIL] Danbooru: {exc}")
+        ok = False
+    return 0 if ok else 1
+
+
+class _Health(BaseHTTPRequestHandler):
+    status_text = "ok"
+
+    def do_GET(self) -> None:  # noqa: N802
+        body = f"ok\n{_Health.status_text}\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_HEAD = do_GET  # noqa: N815
+
+    def log_message(self, *_args) -> None:
+        pass
+
+
+def start_health_server(port: int) -> None:
+    server = HTTPServer(("0.0.0.0", port), _Health)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log(f"[INFO] health endpoint listening on port {port}")
+
+
+def run_loop(cfg: Config, hist: History) -> None:
+    if cfg.port:
+        start_health_server(cfg.port)
+    interval = cfg.interval * 60
+    next_run = time.time()
+    log(f"[INFO] loop started: {cfg.count} image(s) every {cfg.interval} min")
+    while not STOP.is_set():
+        try:
+            n = run_once(cfg, hist)
+            _Health.status_text = f"last run {time.strftime('%Y-%m-%d %H:%M:%S')}: {n} sent"
+        except Exception as exc:                       # never let the loop die
+            log(f"[ERROR] batch failed: {exc}")
+        next_run += interval
+        now = time.time()
+        if next_run <= now:                            # fell behind (e.g. host slept): don't burst
+            next_run = now + interval
+        STOP.wait(max(0, next_run - time.time()))
+
+
+def main() -> int:
+    load_env_file(Path(__file__).resolve().parent / ".env")
+    ap = argparse.ArgumentParser(description="Hourly random Genshin image poster for Telegram")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="post one batch now and exit (default)")
+    mode.add_argument("--loop", action="store_true", help="run forever, one batch every INTERVAL_MINUTES")
+    mode.add_argument("--check", action="store_true", help="verify Telegram + Danbooru access and exit")
+    mode.add_argument("--dry-run", action="store_true", help="pick and download but do not send/record")
+    args = ap.parse_args()
+
+    cfg = Config()
+    signal.signal(signal.SIGINT, lambda *_: STOP.set())
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, lambda *_: STOP.set())
+
+    if args.check:
+        return run_check(cfg)
+    if not args.dry_run:
+        cfg.check_telegram()
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    hist = History(cfg.data_dir / "history.json")
+    if args.loop:
+        run_loop(cfg, hist)
+        return 0
+    n = run_once(cfg, hist, dry_run=args.dry_run)
+    return 0 if n else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,27 @@
+# Optional: run the bot hourly on GitHub Actions instead of a server.
+# Put TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Settings > Secrets and variables > Actions.
+# history.json is committed back to the repo so nothing is posted twice. Use a PRIVATE repo.
+name: hourly-post
+on:
+  schedule:
+    - cron: "7 * * * *"        # every hour at minute 7 (UTC)
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency: hourly-post
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python danbooru_tg_bot.py --once
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DATA_DIR: data
+      - run: |
+          git config user.name "bot"; git config user.email "bot@users.noreply.github.com"
+          git add data/history.json data/characters.json
+          git diff --cached --quiet || (git commit -m "update history" && git push)
