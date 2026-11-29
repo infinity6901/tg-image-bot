@@ -3,3 +3,6 @@ __pycache__/
 data/tmp/
 *.corrupt
 *.tmp
+data/
+__pycache__/
+.env
