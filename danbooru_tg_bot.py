@@ -568,7 +568,7 @@ def choose_variant(cfg: Config, post: dict) -> Optional[Tuple[str, str]]:
     return (url, ext) if ext in IMAGE_EXTS else None
 
 
-def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict, gender: str = "any") -> bool:
+def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict) -> bool:
     pid = int(post.get("id") or 0)
     if not pid or pid in claimed or hist.seen(pid, str(post.get("md5") or "")):
         return False
@@ -576,15 +576,8 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
         return False
     if int(post.get("score") or 0) < cfg.min_score:
         return False
-    require, exclude = set(cfg.require), set(cfg.exclude)
-    if gender == "female":                       # safety net on top of the character-level gender
-        require.add("1girl")
-        exclude |= {"1boy", "2boys", "multiple_boys"}
-    elif gender == "male":
-        require.add("1boy")
-        exclude |= {"1girl", "2girls", "multiple_girls"}
     tags = set(str(post.get("tag_string") or "").lower().split())
-    return require <= tags and not (exclude & tags)
+    return cfg.require <= tags and not (cfg.exclude & tags)
 
 
 class Picked:
@@ -681,7 +674,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False) -> int:
                 continue
             random.shuffle(posts)
             for post in posts:
-                if not post_is_acceptable(cfg, hist, claimed, post, gender):
+                if not post_is_acceptable(cfg, hist, claimed, post):
                     continue
                 variant = choose_variant(cfg, post)
                 if not variant:
