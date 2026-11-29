@@ -37,6 +37,9 @@ Setup
      EXTRA_HASHTAGS=#genshin_impact #GenshinImpact   # added to the album caption ("none" = off)
      MIN_ASPECT=0.6               MAX_ASPECT=1.2   # width/height range, keeps the album grid tidy
      CHARACTERS=                  # comma list to restrict/override, e.g. "furina,hu tao,xiao"
+     CHARACTER_TAGS=              # extra Danbooru tags per character: "name=tag1|tag2; name2=tag3".
+                                  # Merged with the built-in ones (e.g. tsaritsa has 2 tags);
+                                  # a name not in the roster is added as a new character.
      MAX_MB=10                    # skip files bigger than this (Telegram photo hard limit: 10)
      DANBOORU_LOGIN= / DANBOORU_API_KEY=    # optional, only if Danbooru rate-limits/blocks you
      DATA_DIR=./data              # put this on a persistent volume if your host has one
@@ -100,18 +103,22 @@ GENSHIN_NAMES: List[str] = [
     "Pulcinella", "Signora", "Tsaritsa", "Capitano", "Sandrone",
 ]
 
-# Names whose Danbooru tag is NOT simply "<name>_(genshin_impact)".
-SPECIAL_TAGS: Dict[str, str] = {
-    "raiden shogun": "raiden_shogun", "yae miko": "yae_miko",
-    "kamisato ayaka": "kamisato_ayaka", "kamisato ayato": "kamisato_ayato",
-    "kaedehara kazuha": "kaedehara_kazuha", "sangonomiya kokomi": "sangonomiya_kokomi",
-    "arataki itto": "arataki_itto", "shikanoin heizou": "shikanoin_heizou",
-    "kujou sara": "kujou_sara", "kuki shinobu": "kuki_shinobu",
-    "yumemizuki mizuki": "yumemizuki_mizuki",
-    "tsaritsa": "anastasya_(genshin_impact)", "capitano": "il_capitano_(genshin_impact)",
-    "kokomi": "sangonomiya_kokomi", "ayaka": "kamisato_ayaka", "kazuha": "kaedehara_kazuha",
-    "raiden": "raiden_shogun", "ei": "raiden_shogun", "childe": "tartaglia_(genshin_impact)",
-    "scaramouche": "wanderer_(genshin_impact)",
+# Characters whose Danbooru tag is NOT simply "<name>_(genshin_impact)", or who people tag under
+# several different tags. A character with several tags uses all of them (one is picked at random
+# each time). Tags that don't exist or have too few posts are dropped automatically.
+# Add your own without touching the code via the CHARACTER_TAGS setting.
+BUILTIN_ALIASES: Dict[str, List[str]] = {
+    "raiden shogun": ["raiden_shogun"], "yae miko": ["yae_miko"],
+    "kamisato ayaka": ["kamisato_ayaka"], "kamisato ayato": ["kamisato_ayato"],
+    "kaedehara kazuha": ["kaedehara_kazuha"], "sangonomiya kokomi": ["sangonomiya_kokomi"],
+    "arataki itto": ["arataki_itto"], "shikanoin heizou": ["shikanoin_heizou"],
+    "kujou sara": ["kujou_sara"], "kuki shinobu": ["kuki_shinobu"],
+    "yumemizuki mizuki": ["yumemizuki_mizuki"],
+    "tsaritsa": ["anastasya_(genshin_impact)", "tsaritsa_(genshin_impact)"],
+    "capitano": ["il_capitano_(genshin_impact)", "capitano_(genshin_impact)"],
+    "kokomi": ["sangonomiya_kokomi"], "ayaka": ["kamisato_ayaka"], "kazuha": ["kaedehara_kazuha"],
+    "raiden": ["raiden_shogun"], "ei": ["raiden_shogun"],
+    "childe": ["tartaglia_(genshin_impact)"], "scaramouche": ["wanderer_(genshin_impact)"],
 }
 
 # Used only if the Danbooru tag lookup fails and there is no cache yet.
@@ -216,6 +223,7 @@ class Config:
         self.hashtags = "" if tags.lower() == "none" else (tags or "#genshin_impact #GenshinImpact")
         self.min_aspect = env_float("MIN_ASPECT", 0.6)
         self.max_aspect = env_float("MAX_ASPECT", 1.2)
+        self.alias_text = e("CHARACTER_TAGS") or ""
         self.only_chars = [c.strip() for c in (e("CHARACTERS") or "").split(",") if c.strip()]
         self.max_bytes = int(float(e("MAX_MB") or 10) * 1024 * 1024)
         if self.send_as == "photo":
@@ -437,13 +445,53 @@ class History:
 # Characters
 # --------------------------------------------------------------------------------------
 
-def name_to_tag(name: str) -> str:
+def _norm_tag(t: str) -> str:
+    return t.strip().lower().replace(" ", "_")
+
+
+def default_tag(name: str) -> str:
     low = name.strip().lower()
-    if "(" in low or "_" in low:            # already a tag
-        return low.replace(" ", "_")
-    if low in SPECIAL_TAGS:
-        return SPECIAL_TAGS[low]
+    if "(" in low or "_" in low:                 # already a Danbooru tag
+        return _norm_tag(low)
     return f"{low.replace(' ', '_')}_(genshin_impact)"
+
+
+def parse_aliases(text: str) -> Dict[str, List[str]]:
+    """'name=tag1|tag2; other=tag3' (entries split by ; or new lines) -> {name: [tags]}."""
+    out: Dict[str, List[str]] = {}
+    for entry in re.split(r"[;\n]+", text or ""):
+        entry = entry.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        name, sep, rest = entry.partition("=")
+        name = name.strip().lower()
+        tags = [_norm_tag(t) for t in re.split(r"[|,]", rest) if t.strip()] if sep else []
+        if name:
+            bucket = out.setdefault(name, [])
+            bucket += [t for t in tags if t not in bucket]
+    return out
+
+
+def build_groups(cfg: Config) -> Dict[str, List[str]]:
+    """{character label: [danbooru tags]} from the roster + built-in aliases + CHARACTER_TAGS."""
+    known = {n.lower() for n in GENSHIN_NAMES}
+    alias = {k: list(v) for k, v in BUILTIN_ALIASES.items()}
+    user = parse_aliases(cfg.alias_text)
+    for name, extra in user.items():
+        base = alias.get(name) or ([default_tag(name)] if (name in known or not extra) else [])
+        alias[name] = list(dict.fromkeys(base + extra))
+    names = cfg.only_chars or (GENSHIN_NAMES + [k for k in user if k not in known])
+    groups: Dict[str, List[str]] = {}
+    owner: Dict[str, str] = {}
+    for n in names:
+        tags = alias.get(n.strip().lower()) or [default_tag(n)]
+        label = next((owner[t] for t in tags if t in owner), None) or pretty_name(n)
+        bucket = groups.setdefault(label, [])
+        for t in tags:                            # same tag under two names -> one character
+            if t not in bucket:
+                bucket.append(t)
+            owner.setdefault(t, label)
+    return groups
 
 
 def _count_posts(cfg: Config, tags: str) -> int:
@@ -452,12 +500,15 @@ def _count_posts(cfg: Config, tags: str) -> int:
     return int(c.get("posts", 0)) if isinstance(c, dict) else int(c or 0)
 
 
-def get_characters(cfg: Config) -> Dict[str, str]:
-    """{danbooru_tag: 'female' | 'male' | 'unknown'}, validated live and cached for 7 days."""
-    names = cfg.only_chars or GENSHIN_NAMES
-    candidates = sorted({name_to_tag(n) for n in names})
+def _fallback_groups() -> Dict[str, dict]:
+    return {pretty_name(t): {"tags": [t], "gender": "unknown"} for t in FALLBACK_TAGS}
+
+
+def get_characters(cfg: Config) -> Dict[str, dict]:
+    """{label: {'tags': [...], 'gender': 'female'|'male'|'unknown'}}, validated live, cached 7 days."""
+    groups = build_groups(cfg)
     cache = cfg.data_dir / "characters.json"
-    key = {"v": 2, "min_posts": cfg.min_posts, "names": candidates}
+    key = {"v": 3, "min_posts": cfg.min_posts, "groups": groups}
     try:
         c = json.loads(cache.read_text(encoding="utf-8"))
         if c.get("key") == key and time.time() - c.get("ts", 0) < c.get("ttl", 7 * 86400) and c.get("chars"):
@@ -465,47 +516,54 @@ def get_characters(cfg: Config) -> Dict[str, str]:
     except Exception:
         pass
 
-    good: List[str] = []
-    dropped: List[str] = []
+    counts: Dict[str, int] = {}
+    all_tags = sorted({t for ts in groups.values() for t in ts})
     try:
-        for i in range(0, len(candidates), 60):
-            chunk = candidates[i:i + 60]
+        for i in range(0, len(all_tags), 60):
+            chunk = all_tags[i:i + 60]
             rows = dan_get_json(cfg, "tags.json", {
                 "search[name_comma]": ",".join(chunk), "limit": "100", "only": "name,post_count",
             })
-            have = {r["name"]: int(r.get("post_count") or 0) for r in rows if isinstance(r, dict) and "name" in r}
-            for tag in chunk:
-                (good if have.get(tag, 0) >= cfg.min_posts else dropped).append(tag)
+            counts.update({r["name"]: int(r.get("post_count") or 0)
+                           for r in rows if isinstance(r, dict) and "name" in r})
             time.sleep(1)
     except Exception as exc:
         log(f"[WARN] could not validate character tags ({exc})")
-        return {t: "unknown" for t in (candidates if cfg.only_chars else FALLBACK_TAGS)}
+        if cfg.only_chars:
+            return {lbl: {"tags": ts, "gender": "unknown"} for lbl, ts in groups.items()}
+        return _fallback_groups()
 
+    chars: Dict[str, dict] = {}
+    dropped: List[str] = []
+    for label, tags in groups.items():
+        ok = [t for t in tags if counts.get(t, 0) >= cfg.min_posts]
+        dropped += [t for t in tags if t not in ok]
+        if ok:
+            chars[label] = {"tags": ok, "gender": "unknown"}
     if dropped:
         log(f"[INFO] skipped {len(dropped)} tag(s) with no/too few posts: {', '.join(dropped[:12])}"
             f"{' ...' if len(dropped) > 12 else ''}")
-    if not good:
-        return {t: "unknown" for t in FALLBACK_TAGS}
+    if not chars:
+        return _fallback_groups()
 
-    # Work out each character's gender from how their posts are tagged (1girl vs 1boy).
-    chars: Dict[str, str] = {}
+    # Gender from how the character's posts are tagged (1girl vs 1boy), using its biggest tag.
     fails = 0
-    log(f"[INFO] detecting gender for {len(good)} characters (one-time, cached for a week)...")
-    for tag in good:
-        gender = "unknown"
-        if fails < 3:
-            try:
-                girls = _count_posts(cfg, f"{tag} 1girl")
-                boys = _count_posts(cfg, f"{tag} 1boy")
-                if girls or boys:
-                    gender = "male" if boys > girls else "female"
-                fails = 0
-            except Exception as exc:
-                fails += 1
-                log(f"[WARN] gender lookup failed for {tag}: {exc}")
-            time.sleep(0.25)
-        chars[tag] = gender
-    unknown = sum(1 for g in chars.values() if g == "unknown")
+    log(f"[INFO] detecting gender for {len(chars)} characters (one-time, cached for a week)...")
+    for label, info in chars.items():
+        if fails >= 3:
+            break
+        top = max(info["tags"], key=lambda t: counts.get(t, 0))
+        try:
+            girls = _count_posts(cfg, f"{top} 1girl")
+            boys = _count_posts(cfg, f"{top} 1boy")
+            if girls or boys:
+                info["gender"] = "male" if boys > girls else "female"
+            fails = 0
+        except Exception as exc:
+            fails += 1
+            log(f"[WARN] gender lookup failed for {top}: {exc}")
+        time.sleep(0.25)
+    unknown = sum(1 for v in chars.values() if v["gender"] == "unknown")
     try:
         cfg.data_dir.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps({
@@ -514,16 +572,17 @@ def get_characters(cfg: Config) -> Dict[str, str]:
         }), encoding="utf-8")
     except OSError:
         pass
-    males = sum(1 for g in chars.values() if g == "male")
+    males = sum(1 for v in chars.values() if v["gender"] == "male")
     log(f"[INFO] {len(chars)} characters ({males} male, {len(chars) - males - unknown} female, {unknown} unknown)")
     return chars
 
 
-def pick_run_gender(cfg: Config, chars: Dict[str, str]) -> str:
+def pick_run_gender(cfg: Config, chars: Dict[str, dict]) -> str:
     """Decide the gender for this whole batch so an album never mixes male and female."""
     if cfg.gender == "any":
         return "any"
-    enough = [g for g in ("female", "male") if sum(1 for v in chars.values() if v == g) >= cfg.count]
+    enough = [g for g in ("female", "male")
+              if sum(1 for v in chars.values() if v["gender"] == g) >= cfg.count]
     if cfg.gender in ("female", "male"):
         return cfg.gender if cfg.gender in enough else "any"
     return random.choice(enough) if enough else "any"
@@ -646,6 +705,31 @@ def send_batch(cfg: Config, hist: History, items: List[Picked]) -> int:
     return sent
 
 
+def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
+               tmp_root: Path, label: str) -> Optional[Picked]:
+    random.shuffle(posts)
+    for post in posts:
+        if not post_is_acceptable(cfg, hist, claimed, post):
+            continue
+        variant = choose_variant(cfg, post)
+        if not variant:
+            continue
+        url, ext = variant
+        dest = tmp_root / f"{int(post['id'])}.{ext}"
+        try:
+            download_file(cfg, url, dest, cfg.max_bytes)
+        except TooBig as exc:
+            log(f"[SKIP] post {post['id']} too large ({exc})")
+            continue
+        except Exception as exc:
+            log(f"[WARN] post {post['id']}: {exc}")
+            continue
+        claimed.add(int(post["id"]))
+        log(f"[PICK] {label} -> post {post['id']} ({dest.stat().st_size // 1024} KB)")
+        return Picked(post, label, dest, ext)
+    return None
+
+
 def run_once(cfg: Config, hist: History, dry_run: bool = False) -> int:
     tmp_root = cfg.data_dir / "tmp"
     shutil.rmtree(tmp_root, ignore_errors=True)      # wipe leftovers of any crashed run
@@ -657,48 +741,41 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False) -> int:
             log("[ERROR] no characters available")
             return 0
         gender = pick_run_gender(cfg, all_chars)
-        chars = [t for t, g in all_chars.items() if gender == "any" or g == gender]
-        random.shuffle(chars)
-        log(f"[INFO] this batch: {gender} characters ({len(chars)} to choose from)")
+        labels = [l for l, v in all_chars.items() if gender == "any" or v["gender"] == gender]
+        random.shuffle(labels)
+        log(f"[INFO] this batch: {gender} characters ({len(labels)} to choose from)")
         claimed: Set[int] = set()
+        used: Set[str] = set()
         attempts = 0
-        queue = list(chars)
+        queue = list(labels)
         while len(picked) < cfg.count and attempts < cfg.max_attempts and not STOP.is_set():
-            if not queue:
-                queue = list(chars)
-                random.shuffle(queue)
-            tag = queue.pop()
-            if any(p.char_tag == tag for p in picked):
-                continue                              # different character for every image
-            attempts += 1
-            try:
-                posts = fetch_random_posts(cfg, tag)
-            except Exception as exc:
-                log(f"[WARN] {exc}")
-                time.sleep(2)
-                continue
-            random.shuffle(posts)
-            for post in posts:
-                if not post_is_acceptable(cfg, hist, claimed, post):
-                    continue
-                variant = choose_variant(cfg, post)
-                if not variant:
-                    continue
-                url, ext = variant
-                dest = tmp_root / f"{int(post['id'])}.{ext}"
-                try:
-                    download_file(cfg, url, dest, cfg.max_bytes)
-                except TooBig as exc:
-                    log(f"[SKIP] post {post['id']} too large ({exc})")
-                    continue
-                except Exception as exc:
-                    log(f"[WARN] post {post['id']}: {exc}")
-                    continue
-                claimed.add(int(post["id"]))
-                picked.append(Picked(post, tag, dest, ext))
-                log(f"[PICK] {pretty_name(tag)} -> post {post['id']} ({dest.stat().st_size // 1024} KB)")
+            if len(used) >= len(labels):
+                log("[INFO] every available character already used in this batch")
                 break
-            time.sleep(1)                             # be polite to Danbooru
+            if not queue:
+                queue = [l for l in labels if l not in used]
+                random.shuffle(queue)
+            label = queue.pop()
+            if label in used:
+                continue                              # different character for every image
+            tags = list(all_chars[label]["tags"])
+            random.shuffle(tags)                      # a character may have several tags
+            item: Optional[Picked] = None
+            for tag in tags:
+                attempts += 1
+                try:
+                    posts = fetch_random_posts(cfg, tag)
+                except Exception as exc:
+                    log(f"[WARN] {exc}")
+                    time.sleep(2)
+                    continue
+                item = _pick_from(cfg, hist, claimed, posts, tmp_root, label)
+                time.sleep(1)                         # be polite to Danbooru
+                if item:
+                    break
+            if item:
+                picked.append(item)
+                used.add(label)
 
         if not picked:
             log("[WARN] nothing new to send this round")

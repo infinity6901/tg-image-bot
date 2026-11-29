@@ -37,11 +37,32 @@ Unset or empty means the default. Changes apply on the next run, no code edits n
 | `EXTRA_HASHTAGS` | `#genshin_impact #GenshinImpact` | Appended after the character hashtags. `none` = remove. |
 | `MIN_ASPECT` / `MAX_ASPECT` | `0.6` / `1.2` | Allowed width/height range. Keeps the album grid tidy; widen it to allow tall or wide images. |
 | `CHARACTERS` | all roster characters | Restrict to specific characters, comma separated, e.g. `furina, hu tao, xiao`. List at least `IMAGES_PER_RUN` of them, and at least that many of one gender if `GENDER` isn't `any`. Raw Danbooru tags like `furina_(genshin_impact)` also work. |
+| `CHARACTER_TAGS` | built-in aliases | Add extra Danbooru tags for a character, or add a new character. Format: `name=tag1\|tag2; other name=tag3` (separate entries with `;` or new lines). See below. |
 | `MIN_POSTS` | `500` | Skip characters with fewer Danbooru posts than this. Lower it to include rarer characters. |
 | `MAX_MB` | `10` | Skip files larger than this. Telegram photos are capped at 10 MB. |
 
-`CHARACTERS`, `MIN_POSTS` and `MAX_MB` are also read from **Secrets** if you prefer to keep them
+`CHARACTERS`, `CHARACTER_TAGS`, `MIN_POSTS` and `MAX_MB` are also read from **Secrets** if you prefer to keep them
 there (Variables win if both exist).
+
+### Characters with several tags (`CHARACTER_TAGS`)
+
+Some characters are tagged on Danbooru in more than one way. The bot treats them as **one
+character** and picks one of their tags at random each time (a hashtag still shows the single
+name). Built in already: Tsaritsa (`anastasya_(genshin_impact)`, `tsaritsa_(genshin_impact)`) and
+Capitano (`il_capitano_(genshin_impact)`, `capitano_(genshin_impact)`).
+
+Your entries are **added** to the built-in ones. Tags that don't exist or have fewer than
+`MIN_POSTS` posts are skipped automatically (the run log lists them).
+
+```
+CHARACTER_TAGS = hu tao=hutao_(genshin_impact); lumine=lumine_(genshin_impact)|traveler_(genshin_impact)
+```
+
+- `name=tagA|tagB` adds those tags to that character (the usual `name_(genshin_impact)` tag
+  stays too if the character is in the roster).
+- A name that isn't in the roster is added as a **new character** using only the tags you give.
+- With multi-line values, put one entry per line.
+- Changing it refreshes the character cache on the next run.
 
 ## Secrets
 
