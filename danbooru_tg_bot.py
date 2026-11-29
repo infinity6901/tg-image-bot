@@ -52,6 +52,22 @@ Setup
      STRICT_CHARACTER=0           # 1 = only accept posts whose character tags are just the picked
                                   # character (rejects group art / background cameos). Default off.
      GENDER_OVERRIDES=            # fix wrong gender guesses: "kachina=female, xiao=male"
+     SCORE_WEIGHT=1               # >0: higher-scored posts are picked more often (weight = score^this).
+                                  # 0 = every candidate equally likely. Try 0.5 (gentle) .. 2 (strong).
+     ARTIST_CREDIT=1              # 1 = add "🎨 artist" links (to the Danbooru post) under the hashtags
+     WALLPAPER_PER_DAY=1          # 0 = off. Uncompressed wallpaper document(s) sent this many times a day
+     WALLPAPER_HOUR=9             # local hour of the first drop (see TZ); later drops are spread evenly
+     WALLPAPER_TYPE=pc            # pc = wide (16:9-ish) | mobile = tall (9:16-ish)
+     WALLPAPER_COUNT=1            # images per drop (1-5)
+     WALLPAPER_MAX_MB=8           # skip originals bigger than this
+     WALLPAPER_MIN_PX=1920        # long side must be at least this
+     BIRTHDAYS=1                  # 1 = on a character's birthday post a solo spotlight album
+     BIRTHDAY_HOUR=8              # local hour it is posted
+     BIRTHDAY_IMAGES=5            # images in the spotlight album (1-10)
+     INDEX_POSTS=0                # 1 = keep Female / Male / Other #hashtag index posts up to date
+     INDEX_MESSAGE_IDS=           # ids of existing index posts to edit (survives redeploys, see README)
+     INDEX_PIN=0                  # 1 = pin the first index post when it is created
+     TZ=                          # e.g. Asia/Kolkata: timezone for log times, wallpaper and birthdays
      MAX_MB=10                    # skip files bigger than this (Telegram photo hard limit: 10)
      DANBOORU_LOGIN= / DANBOORU_API_KEY=    # optional, only if Danbooru rate-limits/blocks you
      DATA_DIR=./data              # put this on a persistent volume if your host has one
@@ -64,6 +80,8 @@ Run
   python danbooru_tg_bot.py --dry-run    # pick + download, but do not send or record anything
   python danbooru_tg_bot.py --once       # one batch now, then exit  (use with cron / schedulers)
   python danbooru_tg_bot.py --loop       # run forever, one batch every INTERVAL_MINUTES
+  python danbooru_tg_bot.py --wallpaper pc|mobile   # send one wallpaper drop now and exit
+  python danbooru_tg_bot.py --post-index # publish / refresh the character index posts and exit
 
 INTERVAL_MINUTES only matters for --loop. With --once the *scheduler* (cron, GitHub Actions'
 `schedule:` line, ...) decides how often the script runs.
@@ -72,6 +90,7 @@ INTERVAL_MINUTES only matters for --loop. With --once the *scheduler* (cron, Git
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import random
@@ -133,6 +152,39 @@ BUILTIN_ALIASES: Dict[str, List[str]] = {
     "childe": ["tartaglia_(genshin_impact)"], "scaramouche": ["wanderer_(genshin_impact)"],
 }
 
+# Character birthdays (month-day), from the in-game profiles as listed by lootbar.gg / techwiser.com
+# (two sources agreeing; Sandrone from topuplist.com). Bennett's Feb 29 is celebrated on Feb 28 in
+# non-leap years, like the game's birthday mail. Characters whose date I could not confirm are left out.
+BIRTHDAYS: Dict[str, str] = {
+    "wanderer": "01-03", "jahoda": "01-05", "lan yan": "01-06", "thoma": "01-09",
+    "chevreuse": "01-10", "sandrone": "01-13", "columbina": "01-14", "diona": "01-18",
+    "citlali": "01-20", "kirara": "01-22", "rosaria": "01-24", "lyney": "02-02",
+    "lynette": "02-02", "alhaitham": "02-11", "beidou": "02-14", "varka": "02-17",
+    "sangonomiya kokomi": "02-22", "bennett": "02-29", "lauma": "03-01", "qiqi": "03-03",
+    "yaoyao": "03-06", "shenhe": "03-10", "xilonen": "03-13", "durin": "03-14", "jean": "03-14",
+    "yumemizuki mizuki": "03-16", "noelle": "03-21", "ifa": "03-23", "kamisato ayato": "03-26",
+    "sigewinne": "03-30", "ineffa": "04-02", "aloy": "04-04", "dehya": "04-07",
+    "charlotte": "04-10", "xianyun": "04-11", "xiao": "04-17", "yelan": "04-20",
+    "kachina": "04-22", "baizhu": "04-25", "diluc": "04-30", "candace": "05-03",
+    "collei": "05-08", "nefer": "05-09", "zibai": "05-15", "gorou": "05-18", "yun jin": "05-21",
+    "dahlia": "05-25", "fischl": "05-27", "sethos": "05-31", "arataki itto": "06-01",
+    "paimon": "06-01", "escoffier": "06-08", "lisa": "06-09", "venti": "06-16",
+    "yoimiya": "06-21", "cyno": "06-23", "raiden shogun": "06-26", "yae miko": "06-27",
+    "barbara": "07-05", "kaveh": "07-09", "kujou sara": "07-14", "hu tao": "07-15",
+    "tartaglia": "07-20", "shikanoin heizou": "07-24", "klee": "07-27", "kuki shinobu": "07-27",
+    "yanfei": "07-28", "mualani": "08-03", "iansan": "08-08", "amber": "08-10", "mika": "08-11",
+    "navia": "08-16", "chiori": "08-17", "faruzan": "08-20", "arlecchino": "08-22",
+    "ningguang": "08-26", "mavuika": "08-28", "mona": "08-31", "chongyun": "09-07",
+    "razor": "09-09", "albedo": "09-13", "clorinde": "09-20", "aino": "09-21", "emilie": "09-22",
+    "freminet": "09-24", "kamisato ayaka": "09-28", "xingqiu": "10-09", "furina": "10-13",
+    "ororon": "10-14", "xinyan": "10-16", "sayu": "10-19", "eula": "10-25", "nahida": "10-27",
+    "kaedehara kazuha": "10-29", "flins": "10-31", "xiangling": "11-02", "skirk": "11-05",
+    "kinich": "11-11", "varesa": "11-15", "keqing": "11-20", "wriothesley": "11-23",
+    "sucrose": "11-26", "kaeya": "11-30", "ganyu": "12-02", "nilou": "12-03", "chasca": "12-10",
+    "neuvillette": "12-18", "layla": "12-19", "dori": "12-21", "gaming": "12-22",
+    "illuga": "12-23", "tighnari": "12-29", "zhongli": "12-31",
+}
+
 # Used only if the Danbooru tag lookup fails and there is no cache yet.
 FALLBACK_TAGS: List[str] = [
     "furina_(genshin_impact)", "raiden_shogun", "hu_tao_(genshin_impact)", "ganyu_(genshin_impact)",
@@ -147,7 +199,7 @@ FALLBACK_TAGS: List[str] = [
 
 POST_FIELDS = (
     "id,md5,file_ext,file_size,file_url,large_file_url,image_width,image_height,"
-    "rating,score,tag_string,tag_string_character,tag_string_copyright,is_deleted,is_banned"
+    "rating,score,tag_string,tag_string_character,tag_string_copyright,tag_string_artist,is_deleted,is_banned"
 )
 GENSHIN_LOWER = {n.lower() for n in GENSHIN_NAMES}
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
@@ -238,6 +290,22 @@ class Config:
         self.max_aspect = env_float("MAX_ASPECT", 1.2)
         self.alias_text = e("CHARACTER_TAGS") or ""
         self.only_chars = [c.strip() for c in (e("CHARACTERS") or "").split(",") if c.strip()]
+        self.score_power = env_float("SCORE_WEIGHT", 1.0)
+        self.artist_credit = (e("ARTIST_CREDIT") or "1").strip().lower() not in ("0", "false", "no", "off")
+        self.wp_per_day = env_int("WALLPAPER_PER_DAY", 1, 0, 6)
+        self.wp_hour = env_int("WALLPAPER_HOUR", 9, 0, 23)
+        self.wp_type = (e("WALLPAPER_TYPE") or "pc").strip().lower()
+        if self.wp_type not in ("pc", "mobile"):
+            self.wp_type = "pc"
+        self.wp_count = env_int("WALLPAPER_COUNT", 1, 1, 5)
+        self.wp_max_bytes = int(env_float("WALLPAPER_MAX_MB", 8) * 1024 * 1024)
+        self.wp_min_px = env_int("WALLPAPER_MIN_PX", 1920, 0, 20000)
+        self.birthdays = (e("BIRTHDAYS") or "1").strip().lower() not in ("0", "false", "no", "off")
+        self.bday_hour = env_int("BIRTHDAY_HOUR", 8, 0, 23)
+        self.bday_count = env_int("BIRTHDAY_IMAGES", 5, 1, 10)
+        self.index_posts = (e("INDEX_POSTS") or "0").strip().lower() in ("1", "true", "yes", "on")
+        self.index_ids = [int(x) for x in re.findall(r"\d+", e("INDEX_MESSAGE_IDS") or "")]
+        self.index_pin = (e("INDEX_PIN") or "0").strip().lower() in ("1", "true", "yes", "on")
         self.strict_char = (e("STRICT_CHARACTER") or "").strip().lower() in ("1", "true", "yes", "on")
         self.gender_overrides = parse_gender_overrides(e("GENDER_OVERRIDES") or "")
         self.favorites = parse_favorites(e("FAVORITES") or "")
@@ -465,6 +533,33 @@ class History:
         tmp.write_text(json.dumps({"ids": sorted(self.ids), "md5": sorted(self.md5)},
                                   separators=(",", ":")), encoding="utf-8")
         os.replace(tmp, self.path)
+
+
+class State:
+    """Tiny key/value store (data/state.json) for 'already done today' markers and index post ids."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.fresh = not path.is_file()                  # True after a redeploy wiped data/
+        self.data: Dict[str, object] = {}
+        if not self.fresh:
+            try:
+                self.data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                self.data = {}
+
+    def get(self, key: str, default=None):
+        return self.data.get(key, default)
+
+    def set(self, key: str, value) -> None:
+        self.data[key] = value
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.data, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------------------
@@ -796,9 +891,30 @@ def item_series_hashtag(it: "Picked") -> str:
     return "#" + re.sub(r"\W+", "_", copyrights[0]).strip("_").lower() if copyrights else ""
 
 
-def make_caption(cfg: Config, items: List[Picked]) -> str:
-    """e.g. '#Mualani #HuTao #Reze #genshin_impact #chainsaw_man' (series tags only for series present)."""
-    parts = [hashtag(i.char_tag) for i in items]
+def _visible_len(markup: str) -> int:
+    return len(html.unescape(re.sub(r"<[^>]+>", "", markup)))
+
+
+def artist_credit(cfg: Config, items: List["Picked"]) -> str:
+    """'🎨 <a href=post>artist</a> · ...' (first artist of each image, deduplicated), or ''."""
+    seen: Set[str] = set()
+    links = []
+    for it in items:
+        names = str(it.post.get("tag_string_artist") or "").split()
+        name = names[0] if names else ""
+        if not name or name.lower() in seen or name.lower() in ("unknown_artist", "third-party_edit"):
+            continue
+        seen.add(name.lower())
+        label = html.escape(name.replace("_", " "))
+        url = html.escape(f"{cfg.danbooru}/posts/{int(it.post.get('id') or 0)}", quote=True)
+        links.append(f'<a href="{url}">{label}</a>')
+    return ("🎨 " + " · ".join(links)) if links else ""
+
+
+def make_caption(cfg: Config, items: List[Picked], prefix: str = "") -> str:
+    """HTML caption: '#Mualani #HuTao #Reze #genshin_impact #chainsaw_man' (+ '🎨 artist links').
+    Series tags appear only for series present; `prefix` (e.g. '🎂') goes in front."""
+    parts = ([prefix] if prefix else []) + [hashtag(i.char_tag) for i in items]
     parts += [item_series_hashtag(i) for i in items]
     parts += cfg.hashtags.split()
     seen: Set[str] = set()
@@ -806,24 +922,33 @@ def make_caption(cfg: Config, items: List[Picked]) -> str:
     for t in parts:
         if t and t.lower() not in seen:
             seen.add(t.lower())
-            out.append(t)
-    return " ".join(out)
+            out.append(html.escape(t))
+    text = " ".join(out)
+    if cfg.artist_credit:
+        credit = artist_credit(cfg, items)
+        while credit and _visible_len(text + "\n" + credit) > 1000:    # Telegram caption limit is 1024
+            credit = credit.rsplit(" · ", 1)[0] if " · " in credit else ""
+        if credit:
+            text += "\n" + credit
+    return text
 
 
 # --------------------------------------------------------------------------------------
 # One batch
 # --------------------------------------------------------------------------------------
 
-def send_batch(cfg: Config, hist: History, items: List[Picked]) -> int:
+def send_batch(cfg: Config, hist: History, items: List[Picked], prefix: str = "",
+               as_kind: Optional[str] = None) -> int:
     """Send items to Telegram as ONE album with ONE caption (falls back to one by one)."""
-    kind = "photo" if cfg.send_as == "photo" else "document"
+    kind = as_kind or ("photo" if cfg.send_as == "photo" else "document")
     sent = 0
     if len(items) >= 2:
         media, files = [], []
         for i, it in enumerate(items):
             entry = {"type": kind, "media": f"attach://f{i}"}
             if i == 0:                                   # Telegram shows a caption under the whole
-                entry["caption"] = make_caption(cfg, items)   # album only if exactly one item has one
+                entry["caption"] = make_caption(cfg, items, prefix)   # album only if exactly one item has one
+                entry["parse_mode"] = "HTML"
             media.append(entry)
             files.append((f"f{i}", f"{it.pid}.{it.ext}", it.path))
         try:
@@ -835,7 +960,7 @@ def send_batch(cfg: Config, hist: History, items: List[Picked]) -> int:
     for it in items:
         try:
             tg_call(cfg, "send" + kind.capitalize(), {
-                "chat_id": cfg.chat_id, "caption": make_caption(cfg, [it]),
+                "chat_id": cfg.chat_id, "caption": make_caption(cfg, [it], prefix), "parse_mode": "HTML",
             }, [(kind, f"{it.pid}.{it.ext}", it.path)])
             hist.add(it.pid, it.md5)
             sent += 1
@@ -848,11 +973,24 @@ def send_batch(cfg: Config, hist: History, items: List[Picked]) -> int:
     return sent
 
 
+def order_posts(cfg: Config, posts: List[dict]) -> List[dict]:
+    """Random order, biased towards higher scores (weighted shuffle; SCORE_WEIGHT=0 -> uniform)."""
+    posts = list(posts)
+    if cfg.score_power <= 0:
+        random.shuffle(posts)
+        return posts
+
+    def key(p: dict) -> float:
+        w = max(int(p.get("score") or 0), 1) ** cfg.score_power
+        return random.random() ** (1.0 / w)
+
+    return sorted(posts, key=key, reverse=True)
+
+
 def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
                tmp_root: Path, label: str, tag: str = "",
                own_tags: Optional[Set[str]] = None) -> Optional[Picked]:
-    random.shuffle(posts)
-    for post in posts:
+    for post in order_posts(cfg, posts):
         if not post_is_acceptable(cfg, hist, claimed, post, own_tags):
             continue
         variant = choose_variant(cfg, post)
@@ -944,6 +1082,285 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False) -> int:
 
 
 # --------------------------------------------------------------------------------------
+# Extras: wallpaper drops, birthday spotlights, channel index
+# --------------------------------------------------------------------------------------
+
+def local_today() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+def wallpaper_slots(cfg: Config) -> List[int]:
+    n = cfg.wp_per_day
+    return sorted((cfg.wp_hour + i * 24 // n) % 24 for i in range(n)) if n > 0 else []
+
+
+def schedule_due(state: State, key: str, slots: List[int], hour: int) -> bool:
+    """True if the next unposted slot of today has arrived. A fresh state (data/ wiped by a redeploy)
+    counts the slots already passed as done, so a redeploy never triggers an immediate extra post."""
+    today = local_today()
+    rec = state.get(key)
+    if not isinstance(rec, dict):
+        rec = {"date": today, "done": sum(1 for h in slots if h <= hour)}
+        state.set(key, rec)
+    elif rec.get("date") != today:
+        rec = {"date": today, "done": 0}
+        state.set(key, rec)
+    done = int(rec.get("done", 0))
+    return done < len(slots) and hour >= slots[done]
+
+
+def mark_slot_done(state: State, key: str) -> None:
+    rec = state.get(key) or {"date": local_today(), "done": 0}
+    state.set(key, {"date": local_today(), "done": int(rec.get("done", 0)) + 1})
+
+
+def wallpaper_variant(cfg: Config, post: dict, kind: str) -> Optional[Tuple[str, str]]:
+    """(url, ext) of the ORIGINAL file if the post is a big enough wallpaper of the wanted shape."""
+    if post.get("is_deleted") or post.get("is_banned"):
+        return None
+    url = post.get("file_url") or ""
+    ext = Path(urllib.parse.urlparse(url).path).suffix.lstrip(".").lower()
+    w, h = int(post.get("image_width") or 0), int(post.get("image_height") or 0)
+    if not url or ext not in IMAGE_EXTS or not w or not h:
+        return None
+    size = int(post.get("file_size") or 0)
+    if size and size > cfg.wp_max_bytes:
+        return None
+    ratio = w / h
+    if kind == "pc":
+        ok = 1.55 <= ratio <= 1.9 and w >= cfg.wp_min_px
+    else:
+        ok = 0.45 <= ratio <= 0.65 and h >= cfg.wp_min_px
+    return (url, ext) if ok else None
+
+
+def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
+                  dry_run: bool = False) -> int:
+    tmp_root = cfg.data_dir / "tmp_wp"
+    shutil.rmtree(tmp_root, ignore_errors=True)
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    picked: List[Picked] = []
+    try:
+        labels = list(chars)
+        random.shuffle(labels)
+        claimed: Set[int] = set()
+        used: Set[str] = set()
+        tries = 0
+        for label in labels:
+            if len(picked) >= cfg.wp_count or tries >= 30 or STOP.is_set():
+                break
+            tags = list(chars[label]["tags"])
+            tag = random.choice(tags)
+            tries += 1
+            try:
+                posts = fetch_random_posts(cfg, tag)
+            except Exception as exc:
+                log(f"[WARN] {exc}")
+                time.sleep(2)
+                continue
+            time.sleep(1)
+            for post in order_posts(cfg, posts):
+                if label in used or not post_is_acceptable(cfg, hist, claimed, post, set(tags)):
+                    continue
+                variant = wallpaper_variant(cfg, post, kind)
+                if not variant:
+                    continue
+                url, ext = variant
+                dest = tmp_root / f"{int(post['id'])}.{ext}"
+                try:
+                    download_file(cfg, url, dest, cfg.wp_max_bytes)
+                except Exception as exc:
+                    log(f"[SKIP] wallpaper post {post['id']}: {exc}")
+                    continue
+                claimed.add(int(post["id"]))
+                used.add(label)
+                log(f"[WALLPAPER] {label} -> post {post['id']} ({dest.stat().st_size // 1024} KB)")
+                picked.append(Picked(post, label, dest, ext, tag))
+                break
+        if not picked:
+            log(f"[WARN] no {kind} wallpaper found this time")
+            return 0
+        if dry_run:
+            return len(picked)
+        n = send_batch(cfg, hist, picked, prefix="🖼 " + ("PC" if kind == "pc" else "Mobile") + " wallpaper",
+                       as_kind="document")
+        log(f"[DONE] sent {n}/{len(picked)} wallpaper(s) to Telegram")
+        return n
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def birthday_labels(chars: Dict[str, dict], today_md: str, leap: bool) -> List[str]:
+    """Labels of pool characters whose birthday is today (Feb 29 birthdays move to Feb 28 off-years)."""
+    wanted = {today_md} | ({"02-29"} if today_md == "02-28" and not leap else set())
+    names = {n for n, md in BIRTHDAYS.items() if md in wanted}
+    out = []
+    for label, info in chars.items():
+        tags = set(info["tags"])
+        if label.lower() in names or any({default_tag(n), _norm_tag(n)} & tags for n in names):
+            out.append(label)
+    return out
+
+
+def run_birthday(cfg: Config, hist: History, label: str, info: dict) -> int:
+    tmp_root = cfg.data_dir / "tmp_bday"
+    shutil.rmtree(tmp_root, ignore_errors=True)
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    picked: List[Picked] = []
+    try:
+        claimed: Set[int] = set()
+        tags = list(info["tags"])
+        for _ in range(4):                                   # a few random samples until we have enough
+            if len(picked) >= cfg.bday_count or STOP.is_set():
+                break
+            tag = random.choice(tags)
+            try:
+                posts = fetch_random_posts(cfg, tag)
+            except Exception as exc:
+                log(f"[WARN] {exc}")
+                time.sleep(2)
+                continue
+            time.sleep(1)
+            while len(picked) < cfg.bday_count:
+                item = _pick_from(cfg, hist, claimed, posts, tmp_root, label, tag, set(tags))
+                if not item:
+                    break
+                picked.append(item)
+        if not picked:
+            log(f"[WARN] no images for {label}'s birthday")
+            return 0
+        n = send_batch(cfg, hist, picked, prefix="🎂")
+        log(f"[DONE] birthday spotlight for {label}: sent {n}/{len(picked)} image(s)")
+        return n
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def index_texts(cfg: Config, chars: Dict[str, dict]) -> List[str]:
+    """Female / Male / Other #hashtag index, split into messages under Telegram's 4096-char limit."""
+    groups = {"female": [], "male": [], "other": []}
+    for label, info in chars.items():
+        groups[info.get("gender") if info.get("gender") in ("female", "male") else "other"].append(label)
+    heads = {"female": "👩 Female characters", "male": "👨 Male characters", "other": "✨ Other"}
+    msgs: List[str] = []
+    for g in ("female", "male", "other"):
+        tags = sorted(hashtag(l) for l in groups[g])
+        if not tags:
+            continue
+        head = f"{heads[g]} ({len(tags)})"
+        chunk: List[str] = []
+        size = 0
+        part = 0
+        for t in tags + [""]:
+            if t == "" or size + len(t) + 1 > 3800:
+                if chunk:
+                    title = head if part == 0 else head + " (cont.)"
+                    msgs.append(title + "\n\n" + " ".join(chunk))
+                    part += 1
+                    chunk, size = [], 0
+            if t:
+                chunk.append(t)
+                size += len(t) + 1
+    return msgs
+
+
+def update_index(cfg: Config, state: State, chars: Dict[str, dict]) -> None:
+    texts = index_texts(cfg, chars)
+    if not texts:
+        return
+    stored = state.get("index")
+    if isinstance(stored, list) and stored:
+        msgs = [dict(m) for m in stored]
+    else:
+        msgs = [{"id": i, "text": None} for i in cfg.index_ids]
+    if [m.get("text") for m in msgs] == texts:
+        return                                               # nothing changed
+    new_msgs: List[dict] = []
+    for i, text in enumerate(texts):
+        cur = msgs[i] if i < len(msgs) else None
+        if cur and cur.get("text") == text:
+            new_msgs.append(cur)
+            continue
+        if cur:
+            try:
+                tg_call(cfg, "editMessageText", {"chat_id": cfg.chat_id, "message_id": str(cur["id"]),
+                                                 "text": text})
+                new_msgs.append({"id": cur["id"], "text": text})
+                continue
+            except TelegramError as exc:
+                if "not modified" in exc.desc.lower():
+                    new_msgs.append({"id": cur["id"], "text": text})
+                    continue
+                log(f"[WARN] index edit failed ({exc.desc}); posting a new index message")
+        res = tg_call(cfg, "sendMessage", {"chat_id": cfg.chat_id, "text": text,
+                                           "disable_notification": "true"})
+        mid = int((res or {}).get("message_id") or 0)
+        new_msgs.append({"id": mid, "text": text})
+        if i == 0 and cfg.index_pin and mid:
+            try:
+                tg_call(cfg, "pinChatMessage", {"chat_id": cfg.chat_id, "message_id": str(mid),
+                                                "disable_notification": "true"})
+            except TelegramError as exc:
+                log(f"[WARN] could not pin index post ({exc.desc})")
+    for extra in msgs[len(texts):]:
+        try:
+            tg_call(cfg, "deleteMessage", {"chat_id": cfg.chat_id, "message_id": str(extra["id"])})
+        except TelegramError:
+            pass
+    state.set("index", new_msgs)
+    log("[INDEX] posts up to date; ids: " + ",".join(str(m["id"]) for m in new_msgs)
+        + "  (set INDEX_MESSAGE_IDS to this so a redeploy edits them instead of re-posting)")
+
+
+def run_extras(cfg: Config, hist: History, state: State) -> None:
+    """Called after each batch in --loop: wallpaper, birthdays, index. Never raises."""
+    lt = time.localtime()
+    try:
+        chars = apply_gender_overrides(cfg, get_characters(cfg))
+    except Exception as exc:
+        log(f"[WARN] extras skipped: {exc}")
+        return
+    if cfg.wp_per_day > 0 and schedule_due(state, "wp", wallpaper_slots(cfg), lt.tm_hour):
+        try:
+            if run_wallpaper(cfg, hist, chars, cfg.wp_type):
+                mark_slot_done(state, "wp")
+        except Exception as exc:
+            log(f"[ERROR] wallpaper failed: {exc}")
+    if cfg.birthdays:
+        try:
+            today = local_today()
+            rec = state.get("bday")
+            todays = sorted(birthday_labels(chars, time.strftime("%m-%d"), _is_leap(lt.tm_year)))
+            if not isinstance(rec, dict):
+                # no record yet (first run, or a redeploy wiped data/): if the posting hour has already
+                # passed today, assume today's birthdays were posted earlier instead of re-posting them
+                rec = {"date": today, "done": todays if lt.tm_hour >= cfg.bday_hour else []}
+                state.set("bday", rec)
+            elif rec.get("date") != today:
+                rec = {"date": today, "done": []}
+                state.set("bday", rec)
+            if lt.tm_hour >= cfg.bday_hour:
+                for label in birthday_labels(chars, time.strftime("%m-%d"), _is_leap(lt.tm_year)):
+                    if label in rec["done"] or STOP.is_set():
+                        continue
+                    log(f"[INFO] it's {label}'s birthday!")
+                    if run_birthday(cfg, hist, label, chars[label]):
+                        rec["done"].append(label)
+                        state.set("bday", rec)
+        except Exception as exc:
+            log(f"[ERROR] birthday post failed: {exc}")
+    if cfg.index_posts:
+        try:
+            update_index(cfg, state, chars)
+        except Exception as exc:
+            log(f"[ERROR] index update failed: {exc}")
+
+
+def _is_leap(year: int) -> bool:
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+
+
+# --------------------------------------------------------------------------------------
 # Checks, health endpoint, scheduler
 # --------------------------------------------------------------------------------------
 
@@ -997,7 +1414,7 @@ def start_health_server(port: int) -> None:
     log(f"[INFO] health endpoint listening on port {port}")
 
 
-def run_loop(cfg: Config, hist: History) -> None:
+def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
     if cfg.port:
         start_health_server(cfg.port)
     interval = cfg.interval * 60
@@ -1009,6 +1426,8 @@ def run_loop(cfg: Config, hist: History) -> None:
             _Health.status_text = f"last run {time.strftime('%Y-%m-%d %H:%M:%S')}: {n} sent"
         except Exception as exc:                       # never let the loop die
             log(f"[ERROR] batch failed: {exc}")
+        if state is not None and not STOP.is_set():
+            run_extras(cfg, hist, state)
         next_run += interval
         now = time.time()
         if next_run <= now:                            # fell behind (e.g. host slept): don't burst
@@ -1024,6 +1443,8 @@ def main() -> int:
     mode.add_argument("--loop", action="store_true", help="run forever, one batch every INTERVAL_MINUTES")
     mode.add_argument("--check", action="store_true", help="verify Telegram + Danbooru access and exit")
     mode.add_argument("--dry-run", action="store_true", help="pick and download but do not send/record")
+    mode.add_argument("--wallpaper", choices=("pc", "mobile"), help="send one wallpaper drop now and exit")
+    mode.add_argument("--post-index", action="store_true", help="publish/refresh the character index posts and exit")
     args = ap.parse_args()
 
     cfg = Config()
@@ -1037,8 +1458,15 @@ def main() -> int:
         cfg.check_telegram()
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     hist = History(cfg.data_dir / "history.json")
+    state = State(cfg.data_dir / "state.json")
+    if args.wallpaper:
+        n = run_wallpaper(cfg, hist, apply_gender_overrides(cfg, get_characters(cfg)), args.wallpaper)
+        return 0 if n else 1
+    if args.post_index:
+        update_index(cfg, state, apply_gender_overrides(cfg, get_characters(cfg)))
+        return 0
     if args.loop:
-        run_loop(cfg, hist)
+        run_loop(cfg, hist, state)
         return 0
     n = run_once(cfg, hist, dry_run=args.dry_run)
     return 0 if n else 1

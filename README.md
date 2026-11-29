@@ -40,6 +40,18 @@ Unset or empty means the default. Changes apply on the next run, no code edits n
 | `CHARACTER_TAGS` | built-in aliases | Add extra Danbooru tags for a character, or add a new character. Format: `name=tag1\|tag2; other name=tag3` (separate entries with `;` or new lines). See below. |
 | `STRICT_CHARACTER` | `0` | `1` = only accept posts whose character tags are just the picked character, so group art and background cameos (e.g. a Kaeya portrait inside an Amber picture) are skipped. |
 | `GENDER_OVERRIDES` | empty | Fix wrong gender guesses: `kachina=female, xiao=male`. Applied on top of the cached guesses, no cache refresh needed. |
+| `SCORE_WEIGHT` | `1` | Higher-scored posts are picked more often (weight = score^this). `0` = all candidates equally likely; `0.5` gentle, `2` strong. No extra API calls. |
+| `ARTIST_CREDIT` | `1` | `1` = add a `🎨 artist` line under the hashtags; each name links to the post on Danbooru. `0` = off. |
+| `WALLPAPER_PER_DAY` | `1` | Uncompressed wallpaper **documents** sent this many times a day (`0` = off, max 6). Drops use your local time (set `TZ`). |
+| `WALLPAPER_HOUR` | `9` | Local hour of the first drop; with several per day they are spread evenly (e.g. 3/day at 9 = 01:00, 09:00, 17:00). |
+| `WALLPAPER_TYPE` | `pc` | `pc` = wide (about 16:9) or `mobile` = tall (about 9:16). |
+| `WALLPAPER_COUNT` / `WALLPAPER_MAX_MB` / `WALLPAPER_MIN_PX` | `1` / `8` / `1920` | Images per drop, largest original accepted, minimum long side in pixels. Originals count against your host's traffic cap. |
+| `BIRTHDAYS` | `1` | On a character's birthday the bot posts a solo spotlight album (`🎂 #Name`) once that day. `0` = off. Table: `BIRTHDAYS` in the script (Bennett's Feb 29 is used on Feb 28 in non-leap years). |
+| `BIRTHDAY_HOUR` / `BIRTHDAY_IMAGES` | `8` / `5` | Local hour it is posted, and how many images (1-10). |
+| `INDEX_POSTS` | `0` | `1` = keep Female / Male / Other `#hashtag` index posts in the chat up to date (edited when characters change). |
+| `INDEX_MESSAGE_IDS` | empty | Ids of existing index posts (printed in the log as `[INDEX] ... ids: ...`). Set this so a redeploy edits them instead of posting new copies. |
+| `INDEX_PIN` | `0` | `1` = pin the first index post when it is created. |
+| `TZ` | server time (UTC) | e.g. `Asia/Kolkata`: timezone for log times, wallpaper hours and birthdays. |
 | `FAVORITES` | empty | Characters to show up more often, e.g. `furina=3, xiao, hu tao=2` (`=weight`, default 1; higher = picked more often among favorites). Each batch gets a random number of them and the rest of the album comes from the normal pool. Does not restrict the pool (that is `CHARACTERS`). |
 | `FAVORITES_CHANCE` | `65` | Percent of batches that include any favorites. `50` = half the batches are all-normal. |
 | `FAVORITES_MIN` / `FAVORITES_MAX` | `1` / half the album | Favorites per batch is a random number in this range. Only favorites matching the batch's gender are used. |
@@ -113,3 +125,15 @@ disk, otherwise history is lost on restart and images can repeat. Set `PORT` to 
 - Downloads to a temp folder, uploads in one `sendMediaGroup` call (streamed from disk, low
   RAM), then deletes the files. Leftovers from a crashed run are wiped on the next start.
 - Only `data/history.json` (~15 bytes per image) and `data/characters.json` are kept.
+
+
+### Extras: wallpapers, birthdays, index
+
+* **Wallpaper drops** run inside `--loop` after a batch, at or after `WALLPAPER_HOUR` (checked every `INTERVAL_MINUTES`).
+  Test one now with `python danbooru_tg_bot.py --wallpaper pc` (or `mobile`).
+* **Birthdays** use the in-game profile dates. Characters whose date could not be confirmed are not in the table.
+* **Index posts**: `python danbooru_tg_bot.py --post-index` publishes them once; with `INDEX_POSTS=1` they are refreshed
+  automatically when the character list changes.
+* **Redeploys and `data/state.json`**: the "already posted today" markers live in `data/`. If your host wipes `data/` on a
+  redeploy, the bot assumes that anything scheduled for an hour that has already passed today was posted, so a redeploy never
+  causes an immediate extra wallpaper or birthday album (the cost: a redeploy after the posting hour can skip that day's one).
