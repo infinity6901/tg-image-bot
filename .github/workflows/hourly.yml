@@ -13,7 +13,7 @@
 name: hourly-post
 on:
   schedule:
-    - cron: "*/10 * * * *"        # every hour at minute 7 (UTC)
+    - cron: "*/12 * * * *"
   workflow_dispatch: {}
 permissions:
   contents: write
