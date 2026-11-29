@@ -112,7 +112,7 @@ GENSHIN_NAMES: List[str] = [
     "Xiao", "Xilonen", "Xingqiu", "Xinyan", "Yae Miko", "Yanfei", "Yaoyao", "Yelan",
     "Yoimiya", "Yumemizuki Mizuki", "Yun Jin", "Zhongli", "Zibai",
     "Dainsleif", "Dottore", "Guizhong", "Katheryne", "Paimon", "Pantalone", "Pierro",
-    "Pulcinella", "Signora", "Tsaritsa", "Capitano", "Sandrone",
+    "Pulcinella", "Signora", "Tsaritsa", "Capitano",
 ]
 
 # Characters whose Danbooru tag is NOT simply "<name>_(genshin_impact)", or who people tag under
@@ -147,8 +147,9 @@ FALLBACK_TAGS: List[str] = [
 
 POST_FIELDS = (
     "id,md5,file_ext,file_size,file_url,large_file_url,image_width,image_height,"
-    "rating,score,tag_string,tag_string_character,is_deleted,is_banned"
+    "rating,score,tag_string,tag_string_character,tag_string_copyright,is_deleted,is_banned"
 )
+GENSHIN_LOWER = {n.lower() for n in GENSHIN_NAMES}
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
 UA = "danbooru-tg-bot/1.0 (+personal hobby bot)"
 STOP = threading.Event()
@@ -451,6 +452,13 @@ class History:
             self.md5.add(md5)
         self._save()
 
+    def add_many(self, pairs: List[Tuple[int, str]]) -> None:
+        for post_id, md5 in pairs:
+            self.ids.add(post_id)
+            if md5:
+                self.md5.add(md5)
+        self._save()                                      # one disk write for the whole album
+
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
@@ -710,9 +718,23 @@ def choose_variant(cfg: Config, post: dict) -> Optional[Tuple[str, str]]:
     if cfg.send_as == "photo":
         if max(w, h) / max(1, min(w, h)) > 20:
             return None                                   # Telegram rejects extreme aspect ratios
-        url = large or orig
-        if url == orig and w + h > 10000:
-            return None                                   # Telegram photo dimension limit
+        size = int(post.get("file_size") or 0)
+        cands = []
+        for u in dict.fromkeys((large, orig)):            # sample first, original as a fallback
+            if not u:
+                continue
+            if u == orig and w + h > 10000:
+                continue                                  # Telegram photo dimension limit
+            if u == orig and u != large and size > 3 * 1024 * 1024:
+                continue                                  # don't burn bandwidth on a big original
+            cands.append(u)
+        ext_of = lambda u: Path(urllib.parse.urlparse(u).path).suffix.lstrip(".").lower()
+        # sendPhoto can choke on .webp, so use a jpg/png variant when there is one
+        pool = [u for u in cands if ext_of(u) in ("jpg", "jpeg", "png")] or \
+               [u for u in cands if ext_of(u) == "webp"]
+        url = pool[0] if pool else ""
+        if not url:
+            return None
     else:
         size = int(post.get("file_size") or 0)
         url = orig if (orig and (not size or size <= cfg.max_bytes)) else (large or orig)
@@ -762,10 +784,22 @@ def series_hashtag(char_tag: str) -> str:
     return "#" + name if name else ""
 
 
+def item_series_hashtag(it: "Picked") -> str:
+    """Series hashtag for one picked image: '(series)' suffix of its tag, else #genshin_impact for
+    roster characters (raiden_shogun, yae_miko, ...), else the post's own copyright tag."""
+    tag = series_hashtag(it.tag)
+    if tag:
+        return tag
+    if it.char_tag.lower() in GENSHIN_LOWER:
+        return "#genshin_impact"
+    copyrights = str(it.post.get("tag_string_copyright") or "").split()
+    return "#" + re.sub(r"\W+", "_", copyrights[0]).strip("_").lower() if copyrights else ""
+
+
 def make_caption(cfg: Config, items: List[Picked]) -> str:
     """e.g. '#Mualani #HuTao #Reze #genshin_impact #chainsaw_man' (series tags only for series present)."""
     parts = [hashtag(i.char_tag) for i in items]
-    parts += [series_hashtag(i.tag) for i in items]
+    parts += [item_series_hashtag(i) for i in items]
     parts += cfg.hashtags.split()
     seen: Set[str] = set()
     out = []
@@ -794,8 +828,7 @@ def send_batch(cfg: Config, hist: History, items: List[Picked]) -> int:
             files.append((f"f{i}", f"{it.pid}.{it.ext}", it.path))
         try:
             tg_call(cfg, "sendMediaGroup", {"chat_id": cfg.chat_id, "media": json.dumps(media)}, files)
-            for it in items:
-                hist.add(it.pid, it.md5)
+            hist.add_many([(it.pid, it.md5) for it in items])
             return len(items)
         except TelegramError as exc:
             log(f"[WARN] album failed ({exc.desc}); sending one by one")
