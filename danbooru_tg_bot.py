@@ -34,7 +34,9 @@ Setup
      EXCLUDE_TAGS=ai-generated,ai-assisted,comic,4koma,3koma,2koma   # "none" = no excludes
      GENDER=random                # random: every batch is all-female OR all-male, never mixed
                                   # female | male: always that one;  any: no restriction
-     EXTRA_HASHTAGS=#genshin_impact #GenshinImpact   # added to the album caption ("none" = off)
+     EXTRA_HASHTAGS=              # extra hashtags added to EVERY album caption (default: none). The series
+                                  # tag (#genshin_impact, #chainsaw_man, ...) is added automatically, only
+                                  # when a character from that series is in the album.
      MIN_ASPECT=0.6               MAX_ASPECT=1.2   # width/height range, keeps the album grid tidy
      CHARACTERS=                  # comma list to restrict/override, e.g. "furina,hu tao,xiao"
      CHARACTER_TAGS=              # extra Danbooru tags per character: "name=tag1|tag2; name2=tag3".
@@ -227,7 +229,7 @@ class Config:
         if self.gender not in ("random", "female", "male", "any"):
             self.gender = "random"
         tags = (e("EXTRA_HASHTAGS") or "").strip()
-        self.hashtags = "" if tags.lower() == "none" else (tags or "#genshin_impact #GenshinImpact")
+        self.hashtags = "" if tags.lower() == "none" else tags
         self.min_aspect = env_float("MIN_ASPECT", 0.6)
         self.max_aspect = env_float("MAX_ASPECT", 1.2)
         self.alias_text = e("CHARACTER_TAGS") or ""
@@ -716,9 +718,25 @@ def hashtag(char_tag: str) -> str:
     return "#" + re.sub(r"[\W_]+", "", pretty_name(char_tag))
 
 
+def series_hashtag(char_tag: str) -> str:
+    """'reze_(chainsaw_man)' -> '#chainsaw_man'; tags without a '(series)' suffix give ''."""
+    m = re.search(r"_\(([^()]+)\)$", char_tag)
+    name = re.sub(r"\W+", "_", m.group(1)).strip("_").lower() if m else ""
+    return "#" + name if name else ""
+
+
 def make_caption(cfg: Config, items: List[Picked]) -> str:
-    """e.g. '#Mualani #HuTao #Citlali #genshin_impact #GenshinImpact'"""
-    return " ".join([hashtag(i.char_tag) for i in items] + ([cfg.hashtags] if cfg.hashtags else []))
+    """e.g. '#Mualani #HuTao #Reze #genshin_impact #chainsaw_man' (series tags only for series present)."""
+    parts = [hashtag(i.char_tag) for i in items]
+    parts += [series_hashtag(i.char_tag) for i in items]
+    parts += cfg.hashtags.split()
+    seen: Set[str] = set()
+    out = []
+    for t in parts:
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    return " ".join(out)
 
 
 # --------------------------------------------------------------------------------------

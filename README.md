@@ -34,7 +34,7 @@ Unset or empty means the default. Changes apply on the next run, no code edits n
 | `MIN_SCORE` | `5` | Skip posts scored below this. Raise it (e.g. `30`) for higher quality. |
 | `REQUIRE_TAGS` | `solo` | Tags every image must have, space or comma separated, as many as you like. Checked locally, so Danbooru's 2-tag limit doesn't apply. `none` = no requirement. `-tag` counts as an exclude; metatags like `rating:g` are ignored (use `RATING`). Very rare combinations can leave a batch short. |
 | `EXCLUDE_TAGS` | `ai-generated,ai-assisted,comic,4koma,3koma,2koma` | Tags that disqualify an image. `none` = exclude nothing. |
-| `EXTRA_HASHTAGS` | `#genshin_impact #GenshinImpact` | Appended after the character hashtags. `none` = remove. |
+| `EXTRA_HASHTAGS` | empty | Extra hashtags added to **every** album. The series hashtag (`#genshin_impact`, `#chainsaw_man`, ...) is added automatically from the character's Danbooru tag, only when that series is in the album, so you normally don't need this. |
 | `MIN_ASPECT` / `MAX_ASPECT` | `0.6` / `1.2` | Allowed width/height range. Keeps the album grid tidy; widen it to allow tall or wide images. |
 | `CHARACTERS` | all roster characters | Restrict to specific characters, comma separated, e.g. `furina, hu tao, xiao`. List at least `IMAGES_PER_RUN` of them, and at least that many of one gender if `GENDER` isn't `any`. Raw Danbooru tags like `furina_(genshin_impact)` also work. |
 | `CHARACTER_TAGS` | built-in aliases | Add extra Danbooru tags for a character, or add a new character. Format: `name=tag1\|tag2; other name=tag3` (separate entries with `;` or new lines). See below. |
