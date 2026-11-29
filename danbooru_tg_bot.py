@@ -276,8 +276,16 @@ class Config:
         if self.send_as not in ("photo", "document"):
             self.send_as = "photo"
         rating = (e("RATING") or "g").strip().lower()
-        self.ratings: List[str] = [] if rating in ("", "any", "all") else \
-            [r for r in re.split(r"[,\s]+", rating) if r in ("g", "s", "q", "e")]
+        words = {"general": "g", "safe": "g", "sfw": "g", "sensitive": "s", "questionable": "q", "explicit": "e"}
+        self.ratings: List[str] = []
+        if rating not in ("any", "all"):
+            for tok in re.split(r"[,\s]+", rating):
+                tok = words.get(tok, tok)
+                if tok in ("g", "s", "q", "e") and tok not in self.ratings:
+                    self.ratings.append(tok)
+            if not self.ratings:                      # a typo must never mean "everything"
+                log(f"[WARN] RATING '{rating}' has no valid rating (g, s, q, e, any); using g")
+                self.ratings = ["g"]
         self.min_score = env_int("MIN_SCORE", 5, -1000)
         self.min_posts = env_int("MIN_POSTS", 500)
         req = env_list("REQUIRE_TAGS", "solo")
@@ -318,7 +326,7 @@ class Config:
         self.fav_chance = env_int("FAVORITES_CHANCE", 65, 0, 100)
         self.fav_min = env_int("FAVORITES_MIN", 1, 0, 10)
         self.fav_max = env_int("FAVORITES_MAX", max(1, self.count // 2), 0, 10)
-        self.max_bytes = int(float(e("MAX_MB") or 10) * 1024 * 1024)
+        self.max_bytes = int(max(0.1, env_float("MAX_MB", 10.0)) * 1024 * 1024)
         if self.send_as == "photo":
             self.max_bytes = min(self.max_bytes, 10 * 1024 * 1024)  # Telegram's photo limit
         self.login = (e("DANBOORU_LOGIN") or "").strip()

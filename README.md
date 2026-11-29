@@ -20,10 +20,17 @@ Each batch is **one album with one hashtag caption**, from **different character
 The workflow commits `data/history.json` back to the repo so nothing is posted twice. Use a
 private repo.
 
+> **Note:** `data/` is now listed in `.gitignore`, so the workflow's "commit history" step is refused and history is not
+> kept between Actions runs (images can repeat). On GitHub Actions either remove `data/` from `.gitignore` and use
+> `git add -f`, or run the bot on a host with a persistent disk (see below).
+
 ## Settings you can change (GitHub Variables)
 
 Settings → Secrets and variables → Actions → **Variables** → New repository variable.
 Unset or empty means the default. Changes apply on the next run, no code edits needed.
+
+This is the short version. **Every setting in every state (unset, empty, valid, invalid, out of range) is in the
+[Complete settings reference](#complete-settings-reference) at the bottom.**
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -161,3 +168,157 @@ the repo) can't pull new code. With `SELF_UPDATE=1` in `.env` the bot updates it
 - **Trust:** it runs whatever is on that URL. Only enable it if nobody but you can push to the repo (use 2FA on GitHub).
 - Settings in `.env` are re-read after every update, so new options just work. Upload the script by hand **once** to
   get the first version that contains this feature; after that it keeps itself current.
+
+---
+
+## Complete settings reference
+
+Every setting the bot reads, what its default is, what it accepts, and what happens in every other state.
+
+### Where you can set them
+
+| Where | When to use it | Rules |
+|---|---|---|
+| **Real environment variables** (a host's "Environment variables" page, `export X=...`) | Hosts with a variables page | They **win** over `.env`. Type values **without quotes** and **without `# comments`**: both are kept literally. |
+| **`.env` file** next to `danbooru_tg_bot.py` | Hosts with a file manager, or running it yourself | One `KEY=value` per line. Quotes are optional. A `#` starts a comment, so `KEY=   # note` means empty. Values that themselves contain `#` (hashtags) must be quoted: `EXTRA_HASHTAGS="#anime #art"`. Start a line with `#` to comment it out. |
+| **GitHub Variables / Secrets** | GitHub Actions runs | Only the settings listed in the `env:` block of `.github/workflows/hourly.yml` are passed through (see [below](#what-works-where)). |
+
+### The states a setting can be in
+
+| State | What happens |
+|---|---|
+| **Not set**, or **set but empty** (`KEY=` / a blank box) | The built-in default is used. Empty and unset are always treated the same. |
+| **`none`** | Only for `REQUIRE_TAGS`, `EXCLUDE_TAGS` and `EXTRA_HASHTAGS`: means "deliberately empty". For `EXCLUDE_TAGS` this is the only way to remove the default list. |
+| **Valid value** | Used as written. Text is case-insensitive. |
+| **Number out of range** | Clamped to the nearest allowed value, no error. Example: `IMAGES_PER_RUN=50` becomes `10`, `0` becomes `1`. |
+| **Not a number** where a number is expected | The default is used, no error. Example: `INTERVAL_MINUTES=hourly` means `60`. |
+| **Unknown word** where a choice is expected | The default is used: `SEND_AS`, `GENDER`, `WALLPAPER_TYPE`. `RATING` is stricter: an unknown value logs a warning and uses `g`, never "everything". |
+| **Yes/no switch, default ON** (`ARTIST_CREDIT`, `BIRTHDAYS`) | Turned off **only** by `0`, `false`, `no` or `off`. Any other value leaves it on. |
+| **Yes/no switch, default OFF** (`STRICT_CHARACTER`, `INDEX_POSTS`, `INDEX_PIN`, `SELF_UPDATE`) | Turned on **only** by `1`, `true`, `yes` or `on`. Any other value leaves it off. |
+
+### Required
+
+| Setting | Default | Valid values | Other states and notes |
+|---|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | none | Token from @BotFather, like `123456:ABC...` | Missing or empty: the bot prints "Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID" and exits (except `--dry-run`). A wrong token gives a Telegram "Unauthorized" error. The token is replaced by `***` in logs. Some hosts also pass it as `BOT_TOKEN`, `TELEGRAM_TOKEN` or `TOKEN`; the bot only reads `TELEGRAM_BOT_TOKEN`. |
+| `TELEGRAM_CHAT_ID` | none | `@channelname` (public), or a number: `-100...` for private channels and supergroups, a positive number for your own chat | Missing or empty: same exit as above. A wrong id gives "chat not found". For a channel the bot must be an **admin** with "Post messages". |
+
+### Running
+
+| Setting | Default | Valid values | Other states and notes |
+|---|---|---|---|
+| `RUN_MODE` | empty (one batch, then exit) | `loop` | Only `loop` is recognised, and only when no flag (`--once`, `--loop`, ...) is on the command line. Anything else is ignored. Needed on hosts whose start command you can't edit. |
+| `INTERVAL_MINUTES` | `60` | `1` to `1440` | Clamped. Only used in loop mode. On GitHub Actions the `cron:` line decides instead. |
+| `IMAGES_PER_RUN` | `5` | `1` to `10` (Telegram's album limit) | Clamped. If fewer characters or posts qualify, a smaller batch is sent. |
+| `TZ` | the server's zone, usually UTC | A zone name like `Asia/Kolkata` | An invalid name silently means UTC. Affects log times and the wallpaper and birthday hours. Best set as a real environment variable, but `.env` works too. |
+| `PORT` | unset | `1` to `65535` | Unset, `0` or not a number: no web page. If set, the bot serves a tiny "ok" page there (for hosts that need an open port or an uptime pinger). Most hosts set it for you. |
+| `DATA_DIR` | `data` next to the script | A folder path | Holds `history.json` (what was sent, so nothing repeats), `characters.json` (cache), `state.json` (daily-post markers) and `tmp/` (images, deleted after every batch). Use an **absolute path** on hosts, since relative paths depend on where the process starts. It must be on storage that survives restarts, or images can repeat. |
+
+### What gets posted
+
+| Setting | Default | Valid values | Other states and notes |
+|---|---|---|---|
+| `RATING` | `g` | `g`, `s`, `q`, `e`; a list like `g,s` or `g s`; words `safe`/`sfw`/`general`/`sensitive`/`questionable`/`explicit`; or `any` / `all` | Unset or empty: `g` (safe). Nothing valid (a typo): warning and `g`. `any` is the only way to allow every rating. |
+| `SEND_AS` | `photo` | `photo`, `document` | Other: `photo`. `photo` = compressed preview (max 10 MB, best album grid). `document` = the original file, uncompressed, bigger and shown as files. |
+| `GENDER` | `random` | `random`, `female`, `male`, `any` | Other: `random`. `random`: each batch is all-female **or** all-male. `female` / `male`: always that gender. `any`: mixed. It applies to the **character**, so gender-bent art of a character is still allowed. If fewer than `IMAGES_PER_RUN` characters have the chosen gender, it falls back to `any`. |
+| `GENDER_OVERRIDES` | empty | `kachina=female, xiao=male` (separate with `,` `;` or new lines) | Entries whose value isn't `male` or `female` are ignored. A name that matches no character logs a warning. Fixes wrong guesses without touching the cache. |
+| `MIN_SCORE` | `5` | Whole number, `-1000` or more | Not a number: `5`. Posts scoring below it are skipped. Try `30` for better art. |
+| `MIN_POSTS` | `500` | Whole number, `0` or more | Not a number: `500`. Characters with fewer Danbooru posts are skipped (the log lists them). Lower it to include rarer characters. Changing it rebuilds the character cache. |
+| `REQUIRE_TAGS` | `solo` | Tags separated by spaces or commas, e.g. `solo long_hair` | Unset or empty: `solo`. `none`: nothing required. `-tag` means "must not have it". Entries with `:` (like `rating:g`) are ignored with a warning (use `RATING`). Checked locally, so Danbooru's 2-tag limit doesn't apply. A rare combination can leave a batch short. |
+| `EXCLUDE_TAGS` | `ai-generated,ai-assisted,comic,4koma,3koma,2koma` | Tags separated by spaces or commas | Unset or empty: the default list. **Your list replaces the default**, so include those names again if you still want them excluded. `none`: exclude nothing. |
+| `STRICT_CHARACTER` | off | `1`, `true`, `yes`, `on` | On: reject posts that also tag a different character (cameos, group art). |
+| `SCORE_WEIGHT` | `1` | A number | `0` or negative: pure random. `1`: gentle preference for higher-scored posts. `2`: strong preference. Not a number: `1`. |
+| `MIN_ASPECT` / `MAX_ASPECT` | `0.6` / `1.2` | Numbers (width ÷ height) | Not a number: the default. **If min is larger than max, no image can qualify** and every batch comes up empty. Keeps the album grid tidy. |
+| `MAX_MB` | `10` | A number (decimals allowed), at least `0.1` | Not a number: `10`. Bigger files are skipped. With `SEND_AS=photo` it is capped at 10 (Telegram's limit). |
+
+### Characters
+
+| Setting | Default | Valid values | Other states and notes |
+|---|---|---|---|
+| `CHARACTERS` | empty (everyone) | Names or Danbooru tags separated by **commas only**, e.g. `furina, hu tao, xiao` | Spaces inside a name are fine. Names that match no valid tag are skipped (see the log). With fewer names than `IMAGES_PER_RUN` you get a smaller batch. Changing it rebuilds the character cache. |
+| `CHARACTER_TAGS` | empty | `name=tag1\|tag2; other=tag3` (entries split by `;` or new lines) | Adds tags to a known character, or adds a new one. An entry without `=` uses the name's usual tag. Your tags are merged with the built-in ones (e.g. Tsaritsa, Capitano). Tags that don't exist or are under `MIN_POSTS` are skipped. |
+| `FAVORITES` | empty (off) | `furina=3, hu tao=2, xiao` | Weight defaults to `1`; a weight that isn't a number is `1`; `0` or negative disables that name. A favorite only counts when it is in that batch's character pool (right gender, allowed by `CHARACTERS`). |
+| `FAVORITES_CHANCE` | `65` | `0` to `100` (percent of batches) | Clamped; not a number: `65`. `0` never, `100` every batch. |
+| `FAVORITES_MIN` | `1` | `0` to `10` | Favorites per favorite-batch is random between `FAVORITES_MIN` and `FAVORITES_MAX`. |
+| `FAVORITES_MAX` | half of `IMAGES_PER_RUN`, at least `1` | `0` to `10` | `0` means no favorites even when the chance hits. Also capped by `IMAGES_PER_RUN` and by how many favorites are eligible. |
+
+### Captions
+
+The caption is one line of character hashtags (`#HuTao #Furina ...`), the series hashtag added automatically (`#genshin_impact`) when that series is in the album, and optional artist credits.
+
+| Setting | Default | Valid values | Other states and notes |
+|---|---|---|---|
+| `EXTRA_HASHTAGS` | empty | Text like `#anime #art` | Empty and `none` both mean nothing extra. Added to **every** album. In `.env` it must be quoted; in a host's variables page, no quotes. |
+| `ARTIST_CREDIT` | on | `0`, `false`, `no`, `off` to turn off | Any other value keeps it on. Adds artist links under the hashtags. |
+
+### Wallpaper drops (loop mode only)
+
+Uncompressed original files, posted as documents, at or after the set hour (checked after each batch, so the real time is the first batch at or after the hour).
+
+| Setting | Default | Valid values | Other states and notes |
+|---|---|---|---|
+| `WALLPAPER_PER_DAY` | `1` | `0` to `6` | `0` turns the feature off. With `2` or more the drops are spread evenly through the day starting at `WALLPAPER_HOUR` (`2` with hour `9` means 09:00 and 21:00). Not a number: `1`. |
+| `WALLPAPER_HOUR` | `9` | `0` to `23` (in your `TZ`) | Clamped. |
+| `WALLPAPER_TYPE` | `pc` | `pc` (wide), `mobile` (tall) | Other: `pc`. |
+| `WALLPAPER_COUNT` | `1` | `1` to `5` | Images per drop. |
+| `WALLPAPER_MAX_MB` | `8` | A number | Larger originals are skipped. |
+| `WALLPAPER_MIN_PX` | `1920` | `0` to `20000` | The long side must be at least this many pixels. |
+
+### Birthdays (loop mode only)
+
+On a character's in-game birthday the bot posts a solo spotlight album, for characters in your pool (`CHARACTERS`, `MIN_POSTS`).
+
+| Setting | Default | Valid values | Other states and notes |
+|---|---|---|---|
+| `BIRTHDAYS` | on | `0`, `false`, `no`, `off` to turn off | Any other value keeps it on. |
+| `BIRTHDAY_HOUR` | `8` | `0` to `23` (your `TZ`) | Clamped. Posted by the first batch at or after this hour that day. |
+| `BIRTHDAY_IMAGES` | `5` | `1` to `10` | Clamped. |
+
+### Index posts (loop mode, or `--post-index`)
+
+Pinned-style "Female / Male / Other" posts listing the character hashtags, kept up to date when the character list changes.
+
+| Setting | Default | Valid values | Other states and notes |
+|---|---|---|---|
+| `INDEX_POSTS` | off | `1`, `true`, `yes`, `on` | Any other value leaves it off. |
+| `INDEX_MESSAGE_IDS` | empty | Message ids like `101,102,103` (any run of digits counts as an id) | After the first index post the log prints `[INDEX] ... ids: ...`. Put those here so a redeploy that wipes `data/` **edits** the old posts instead of posting new ones. |
+| `INDEX_PIN` | off | `1`, `true`, `yes`, `on` | Pins the first index post when it is created. |
+
+### Updates and Danbooru access
+
+| Setting | Default | Valid values | Other states and notes |
+|---|---|---|---|
+| `SELF_UPDATE` | off | `1`, `true`, `yes`, `on` | For hosts without git. Downloads the newest script at start (and while looping), checks it compiles, keeps the old one as `.bak`, restarts. See [self-update](#hosts-without-git-self-update-self_update1). |
+| `SELF_UPDATE_HOURS` | `6` | A number of hours | `0` means check only at start. Not a number: `6`. |
+| `SELF_UPDATE_URL` | this repo's `main` file | An https URL of the script | Use a fork, or a commit URL to freeze a version. |
+| `DANBOORU_LOGIN` + `DANBOORU_API_KEY` | empty | Your Danbooru username and API key | **Both** are needed. With only one set, the bot stays anonymous. Only useful if Danbooru blocks or rate-limits your host. |
+
+### For testing only
+
+| Setting | Default | Notes |
+|---|---|---|
+| `DANBOORU_URL` | `https://danbooru.donmai.us` | Point at a different Danbooru-compatible server. Leave unset. |
+| `TELEGRAM_API` | `https://api.telegram.org` | Point at a different Bot API server. Leave unset. |
+
+### What works where
+
+| Feature | Loop mode (`--loop` / `RUN_MODE=loop`, on a server) | One batch per start (`--once`, cron, GitHub Actions) |
+|---|---|---|
+| Regular albums, favorites, filters, captions | yes | yes |
+| `INTERVAL_MINUTES` | yes | ignored (the scheduler decides) |
+| Wallpaper drops, birthdays, index posts | yes | no (use `--wallpaper pc`, `--post-index` by hand) |
+| `SELF_UPDATE` at start | yes | yes |
+| `SELF_UPDATE_HOURS` re-checks | yes | no |
+| `RUN_MODE` | needed on hosts without `--loop` | not used |
+
+The bundled GitHub Actions workflow passes through only: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `DANBOORU_LOGIN`, `DANBOORU_API_KEY`, `IMAGES_PER_RUN`, `RATING`, `SEND_AS`, `GENDER`, `MIN_SCORE`, `REQUIRE_TAGS`, `EXCLUDE_TAGS`, `EXTRA_HASHTAGS`, `MIN_ASPECT`, `MAX_ASPECT`, `CHARACTERS`, `MIN_POSTS`, `MAX_MB` and `CHARACTER_TAGS`. To use another setting there (for example `FAVORITES` or `ARTIST_CREDIT`), add a line for it to the `env:` block of the workflow.
+
+### Common mistakes
+
+- **Quotes or `# comments` in a host's variables page.** They are not removed there, so they become part of the value. Only `.env` files strip them.
+- **Spaces instead of commas in `CHARACTERS`.** Names are split on commas only, so `furina hu tao` is one unknown name. Write `furina, hu tao`.
+- **`MIN_ASPECT` bigger than `MAX_ASPECT`.** Nothing qualifies and every batch is empty.
+- **Your own `EXCLUDE_TAGS` replaces the default list.** Re-add `ai-generated` and the others if you still want them excluded.
+- **Sample values copied from `.env.example`.** Lines like `FAVORITES=furina=3, hu tao=2` there are examples; set only what you want.
+- **Wallpapers, birthdays or index posts "not happening".** They run only in loop mode. A one-shot run (`--once`, GitHub Actions) never posts them.
+- **`data/` on a disk that gets wiped.** History is lost and images can repeat. Use persistent storage for `DATA_DIR`.
