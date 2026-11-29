@@ -237,7 +237,7 @@ def load_env_file(path: Path) -> None:
         if val[:1] in ("'", '"') and val.find(val[0], 1) > 0:
             val = val[1:val.find(val[0], 1)]            # quoted: take what is inside, ignore a trailing comment
         else:
-            val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
+            val = re.split(r"(?:^|\s)#", val, maxsplit=1)[0].strip()   # "KEY=   # note" -> empty
         if key and key not in os.environ:
             os.environ[key] = val
 
