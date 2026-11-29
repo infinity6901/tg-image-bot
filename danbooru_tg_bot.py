@@ -40,6 +40,13 @@ Setup
      CHARACTER_TAGS=              # extra Danbooru tags per character: "name=tag1|tag2; name2=tag3".
                                   # Merged with the built-in ones (e.g. tsaritsa has 2 tags);
                                   # a name not in the roster is added as a new character.
+     FAVORITES=                   # boosted characters, e.g. "furina=3, xiao, hu tao=2" (=weight, default 1).
+                                  # Each batch gets a random number of them (see below), the rest of the
+                                  # album is filled from the normal pool. Unlike CHARACTERS, this does
+                                  # NOT restrict the pool.
+     FAVORITES_CHANCE=65          # % of batches that include any favorites at all
+     FAVORITES_MIN=1              FAVORITES_MAX=      # favorites per batch: random in [MIN, MAX]
+                                  # (MAX empty = half the album, at least 1)
      MAX_MB=10                    # skip files bigger than this (Telegram photo hard limit: 10)
      DANBOORU_LOGIN= / DANBOORU_API_KEY=    # optional, only if Danbooru rate-limits/blocks you
      DATA_DIR=./data              # put this on a persistent volume if your host has one
@@ -225,6 +232,10 @@ class Config:
         self.max_aspect = env_float("MAX_ASPECT", 1.2)
         self.alias_text = e("CHARACTER_TAGS") or ""
         self.only_chars = [c.strip() for c in (e("CHARACTERS") or "").split(",") if c.strip()]
+        self.favorites = parse_favorites(e("FAVORITES") or "")
+        self.fav_chance = env_int("FAVORITES_CHANCE", 65, 0, 100)
+        self.fav_min = env_int("FAVORITES_MIN", 1, 0, 10)
+        self.fav_max = env_int("FAVORITES_MAX", max(1, self.count // 2), 0, 10)
         self.max_bytes = int(float(e("MAX_MB") or 10) * 1024 * 1024)
         if self.send_as == "photo":
             self.max_bytes = min(self.max_bytes, 10 * 1024 * 1024)  # Telegram's photo limit
@@ -504,6 +515,50 @@ def _fallback_groups() -> Dict[str, dict]:
     return {pretty_name(t): {"tags": [t], "gender": "unknown"} for t in FALLBACK_TAGS}
 
 
+def parse_favorites(text: str) -> Dict[str, float]:
+    """'furina=3, xiao, hu tao=2' -> {'furina': 3.0, 'xiao': 1.0, 'hu tao': 2.0} (weight default 1)."""
+    out: Dict[str, float] = {}
+    for entry in re.split(r"[,;\n]+", text or ""):
+        name, sep, w = entry.partition("=")
+        name = name.strip().lower()
+        if not name:
+            continue
+        try:
+            weight = float(w) if sep and w.strip() else 1.0
+        except ValueError:
+            weight = 1.0
+        out[name] = max(0.0, weight)
+    return out
+
+
+def resolve_favorites(cfg: Config, chars: Dict[str, dict], labels: List[str]) -> Dict[str, float]:
+    """Map favorite names to character labels present in this batch's pool -> {label: weight}."""
+    out: Dict[str, float] = {}
+    pool = set(labels)
+    for name, weight in cfg.favorites.items():
+        want = {default_tag(name), _norm_tag(name)}
+        for label in pool:
+            if label.lower() == name or want & set(chars[label]["tags"]):
+                out[label] = weight
+    return {l: w for l, w in out.items() if w > 0}
+
+
+def weighted_sample(weights: Dict[str, float], k: int) -> List[str]:
+    """k distinct keys, drawn without replacement, probability proportional to weight."""
+    pool = dict(weights)
+    picked: List[str] = []
+    while pool and len(picked) < k:
+        r = random.uniform(0, sum(pool.values()))
+        acc = 0.0
+        for key, w in pool.items():
+            acc += w
+            if r <= acc:
+                picked.append(key)
+                del pool[key]
+                break
+    return picked
+
+
 def get_characters(cfg: Config) -> Dict[str, dict]:
     """{label: {'tags': [...], 'gender': 'female'|'male'|'unknown'}}, validated live, cached 7 days."""
     groups = build_groups(cfg)
@@ -748,6 +803,15 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False) -> int:
         used: Set[str] = set()
         attempts = 0
         queue = list(labels)
+        favs = resolve_favorites(cfg, all_chars, labels)
+        if favs and random.randint(1, 100) <= cfg.fav_chance:
+            hi = min(cfg.fav_max, cfg.count, len(favs))
+            k = random.randint(min(cfg.fav_min, hi), hi)
+            chosen = weighted_sample(favs, k)
+            if chosen:
+                log(f"[INFO] favorites in this batch: {', '.join(chosen)}")
+                rest = [l for l in labels if l not in favs]      # other favorites sit this batch out
+                queue = rest + chosen[::-1]                       # queue.pop() takes from the end
         while len(picked) < cfg.count and attempts < cfg.max_attempts and not STOP.is_set():
             if len(used) >= len(labels):
                 log("[INFO] every available character already used in this batch")

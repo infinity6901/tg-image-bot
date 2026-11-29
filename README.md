@@ -38,6 +38,9 @@ Unset or empty means the default. Changes apply on the next run, no code edits n
 | `MIN_ASPECT` / `MAX_ASPECT` | `0.6` / `1.2` | Allowed width/height range. Keeps the album grid tidy; widen it to allow tall or wide images. |
 | `CHARACTERS` | all roster characters | Restrict to specific characters, comma separated, e.g. `furina, hu tao, xiao`. List at least `IMAGES_PER_RUN` of them, and at least that many of one gender if `GENDER` isn't `any`. Raw Danbooru tags like `furina_(genshin_impact)` also work. |
 | `CHARACTER_TAGS` | built-in aliases | Add extra Danbooru tags for a character, or add a new character. Format: `name=tag1\|tag2; other name=tag3` (separate entries with `;` or new lines). See below. |
+| `FAVORITES` | empty | Characters to show up more often, e.g. `furina=3, xiao, hu tao=2` (`=weight`, default 1; higher = picked more often among favorites). Each batch gets a random number of them and the rest of the album comes from the normal pool. Does not restrict the pool (that is `CHARACTERS`). |
+| `FAVORITES_CHANCE` | `65` | Percent of batches that include any favorites. `50` = half the batches are all-normal. |
+| `FAVORITES_MIN` / `FAVORITES_MAX` | `1` / half the album | Favorites per batch is a random number in this range. Only favorites matching the batch's gender are used. |
 | `MIN_POSTS` | `500` | Skip characters with fewer Danbooru posts than this. Lower it to include rarer characters. |
 | `MAX_MB` | `10` | Skip files larger than this. Telegram photos are capped at 10 MB. |
 
