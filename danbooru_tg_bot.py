@@ -202,8 +202,13 @@ class Config:
             [r for r in re.split(r"[,\s]+", rating) if r in ("g", "s", "q", "e")]
         self.min_score = env_int("MIN_SCORE", 5, -1000)
         self.min_posts = env_int("MIN_POSTS", 500)
-        self.require = set(env_list("REQUIRE_TAGS", "solo"))
+        req = env_list("REQUIRE_TAGS", "solo")
+        self.require = {t for t in req if not t.startswith("-") and ":" not in t}
         self.exclude = set(env_list("EXCLUDE_TAGS", "ai-generated,ai-assisted,comic,4koma,3koma,2koma"))
+        self.exclude |= {t[1:] for t in req if t.startswith("-") and len(t) > 1}   # "-tag" = exclude
+        ignored = [t for t in req if ":" in t]
+        if ignored:  # metatags (rating:g, order:...) can't be matched against a post's tag list
+            log(f"[WARN] REQUIRE_TAGS ignores metatags: {', '.join(ignored)} (use RATING for ratings)")
         self.gender = (e("GENDER") or "random").strip().lower()
         if self.gender not in ("random", "female", "male", "any"):
             self.gender = "random"
