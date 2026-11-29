@@ -49,6 +49,9 @@ Setup
      FAVORITES_CHANCE=65          # % of batches that include any favorites at all
      FAVORITES_MIN=1              FAVORITES_MAX=      # favorites per batch: random in [MIN, MAX]
                                   # (MAX empty = half the album, at least 1)
+     STRICT_CHARACTER=0           # 1 = only accept posts whose character tags are just the picked
+                                  # character (rejects group art / background cameos). Default off.
+     GENDER_OVERRIDES=            # fix wrong gender guesses: "kachina=female, xiao=male"
      MAX_MB=10                    # skip files bigger than this (Telegram photo hard limit: 10)
      DANBOORU_LOGIN= / DANBOORU_API_KEY=    # optional, only if Danbooru rate-limits/blocks you
      DATA_DIR=./data              # put this on a persistent volume if your host has one
@@ -144,7 +147,7 @@ FALLBACK_TAGS: List[str] = [
 
 POST_FIELDS = (
     "id,md5,file_ext,file_size,file_url,large_file_url,image_width,image_height,"
-    "rating,score,tag_string,is_deleted,is_banned"
+    "rating,score,tag_string,tag_string_character,is_deleted,is_banned"
 )
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
 UA = "danbooru-tg-bot/1.0 (+personal hobby bot)"
@@ -234,6 +237,8 @@ class Config:
         self.max_aspect = env_float("MAX_ASPECT", 1.2)
         self.alias_text = e("CHARACTER_TAGS") or ""
         self.only_chars = [c.strip() for c in (e("CHARACTERS") or "").split(",") if c.strip()]
+        self.strict_char = (e("STRICT_CHARACTER") or "").strip().lower() in ("1", "true", "yes", "on")
+        self.gender_overrides = parse_gender_overrides(e("GENDER_OVERRIDES") or "")
         self.favorites = parse_favorites(e("FAVORITES") or "")
         self.fav_chance = env_int("FAVORITES_CHANCE", 65, 0, 100)
         self.fav_min = env_int("FAVORITES_MIN", 1, 0, 10)
@@ -517,6 +522,32 @@ def _fallback_groups() -> Dict[str, dict]:
     return {pretty_name(t): {"tags": [t], "gender": "unknown"} for t in FALLBACK_TAGS}
 
 
+def parse_gender_overrides(text: str) -> Dict[str, str]:
+    """'kachina=female, xiao=male' -> {'kachina': 'female', 'xiao': 'male'} (other values ignored)."""
+    out: Dict[str, str] = {}
+    for entry in re.split(r"[,;\n]+", text or ""):
+        name, _, val = entry.partition("=")
+        name, val = name.strip().lower(), val.strip().lower()
+        if name and val in ("male", "female"):
+            out[name] = val
+    return out
+
+
+def apply_gender_overrides(cfg: Config, chars: Dict[str, dict]) -> Dict[str, dict]:
+    """Copy of chars with GENDER_OVERRIDES applied (the on-disk cache is left untouched)."""
+    if not cfg.gender_overrides:
+        return chars
+    out = {l: dict(v) for l, v in chars.items()}
+    for name, gender in cfg.gender_overrides.items():
+        want = {default_tag(name), _norm_tag(name)}
+        hit = [l for l, v in out.items() if l.lower() == name or want & set(v["tags"])]
+        if not hit:
+            log(f"[WARN] GENDER_OVERRIDES: no character matches '{name}'")
+        for l in hit:
+            out[l]["gender"] = gender
+    return out
+
+
 def parse_favorites(text: str) -> Dict[str, float]:
     """'furina=3, xiao, hu tao=2' -> {'furina': 3.0, 'xiao': 1.0, 'hu tao': 2.0} (weight default 1)."""
     out: Dict[str, float] = {}
@@ -689,7 +720,8 @@ def choose_variant(cfg: Config, post: dict) -> Optional[Tuple[str, str]]:
     return (url, ext) if ext in IMAGE_EXTS else None
 
 
-def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict) -> bool:
+def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict,
+                       own_tags: Optional[Set[str]] = None) -> bool:
     pid = int(post.get("id") or 0)
     if not pid or pid in claimed or hist.seen(pid, str(post.get("md5") or "")):
         return False
@@ -698,12 +730,17 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
     if int(post.get("score") or 0) < cfg.min_score:
         return False
     tags = set(str(post.get("tag_string") or "").lower().split())
+    if cfg.strict_char and own_tags:
+        chars_in_post = set(str(post.get("tag_string_character") or "").lower().split())
+        if not chars_in_post <= own_tags:
+            return False                                  # another character is tagged in this post
     return cfg.require <= tags and not (cfg.exclude & tags)
 
 
 class Picked:
-    def __init__(self, post: dict, char_tag: str, path: Path, ext: str) -> None:
+    def __init__(self, post: dict, char_tag: str, path: Path, ext: str, tag: str = "") -> None:
         self.post, self.char_tag, self.path, self.ext = post, char_tag, path, ext
+        self.tag = tag or char_tag          # the Danbooru tag it was found under (has the "(series)")
 
     @property
     def pid(self) -> int:
@@ -728,7 +765,7 @@ def series_hashtag(char_tag: str) -> str:
 def make_caption(cfg: Config, items: List[Picked]) -> str:
     """e.g. '#Mualani #HuTao #Reze #genshin_impact #chainsaw_man' (series tags only for series present)."""
     parts = [hashtag(i.char_tag) for i in items]
-    parts += [series_hashtag(i.char_tag) for i in items]
+    parts += [series_hashtag(i.tag) for i in items]
     parts += cfg.hashtags.split()
     seen: Set[str] = set()
     out = []
@@ -779,10 +816,11 @@ def send_batch(cfg: Config, hist: History, items: List[Picked]) -> int:
 
 
 def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
-               tmp_root: Path, label: str) -> Optional[Picked]:
+               tmp_root: Path, label: str, tag: str = "",
+               own_tags: Optional[Set[str]] = None) -> Optional[Picked]:
     random.shuffle(posts)
     for post in posts:
-        if not post_is_acceptable(cfg, hist, claimed, post):
+        if not post_is_acceptable(cfg, hist, claimed, post, own_tags):
             continue
         variant = choose_variant(cfg, post)
         if not variant:
@@ -799,7 +837,7 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
             continue
         claimed.add(int(post["id"]))
         log(f"[PICK] {label} -> post {post['id']} ({dest.stat().st_size // 1024} KB)")
-        return Picked(post, label, dest, ext)
+        return Picked(post, label, dest, ext, tag)
     return None
 
 
@@ -809,7 +847,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False) -> int:
     tmp_root.mkdir(parents=True, exist_ok=True)
     picked: List[Picked] = []
     try:
-        all_chars = get_characters(cfg)
+        all_chars = apply_gender_overrides(cfg, get_characters(cfg))
         if not all_chars:
             log("[ERROR] no characters available")
             return 0
@@ -851,7 +889,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False) -> int:
                     log(f"[WARN] {exc}")
                     time.sleep(2)
                     continue
-                item = _pick_from(cfg, hist, claimed, posts, tmp_root, label)
+                item = _pick_from(cfg, hist, claimed, posts, tmp_root, label, tag, set(all_chars[label]["tags"]))
                 time.sleep(1)                         # be polite to Danbooru
                 if item:
                     break
