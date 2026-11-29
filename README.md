@@ -17,12 +17,11 @@ Each batch is **one album with one hashtag caption**, from **different character
    `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
 4. Actions tab → **hourly-post** → **Run workflow** to test. After that it runs by itself.
 
-The workflow commits `data/history.json` back to the repo so nothing is posted twice. Use a
-private repo.
-
-> **Note:** `data/` is now listed in `.gitignore`, so the workflow's "commit history" step is refused and history is not
-> kept between Actions runs (images can repeat). On GitHub Actions either remove `data/` from `.gitignore` and use
-> `git add -f`, or run the bot on a host with a persistent disk (see below).
+The workflow keeps its history (`data/history.json`, what was already sent) in the **Actions cache**: restored at the
+start of every run, saved at the end. Nothing is committed to the repo, so there is no commit noise and `data/` stays in
+`.gitignore`. GitHub deletes a cache that goes 7 days unused, which hourly runs prevent; if the bot is paused for over a
+week, the history starts fresh. A step at the end keeps only the newest 3 caches. On a private repo this uses your
+included Actions minutes (see [limits](#other-controls)); public repos are free.
 
 ## Settings you can change (GitHub Variables)
 

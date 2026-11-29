@@ -1,6 +1,8 @@
 # Optional: run the bot hourly on GitHub Actions instead of a server.
 # Put TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Settings > Secrets and variables > Actions.
-# history.json is committed back to the repo so nothing is posted twice. Use a PRIVATE repo.
+# History (data/history.json = what was already sent) lives in the Actions CACHE: restored at the start of
+# every run and saved at the end, so nothing is posted twice. Nothing is committed to the repo, so data/ can
+# stay in .gitignore. Caches unused for 7 days are deleted by GitHub; hourly runs keep it alive.
 #
 # HOW OFTEN IT RUNS is the `cron:` line below (INTERVAL_MINUTES is only for `--loop` on a server).
 #   every hour: "7 * * * *"   every 2 hours: "7 */2 * * *"   every 30 min: "*/30 * * * *"
@@ -16,7 +18,8 @@ on:
     - cron: "*/12 * * * *"
   workflow_dispatch: {}
 permissions:
-  contents: write
+  contents: read
+  actions: write        # only needed to prune old history caches
 concurrency: hourly-post
 jobs:
   post:
@@ -25,7 +28,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: python danbooru_tg_bot.py --once
+      - name: Restore history
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: bot-data-${{ github.run_id }}     # never exists, so the newest "bot-data-*" cache is used
+          restore-keys: bot-data-
+      - name: Post images
+        run: python danbooru_tg_bot.py --once
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -47,7 +57,17 @@ jobs:
           MIN_POSTS: ${{ vars.MIN_POSTS || secrets.MIN_POSTS }}
           MAX_MB: ${{ vars.MAX_MB || secrets.MAX_MB }}
           CHARACTER_TAGS: ${{ vars.CHARACTER_TAGS || secrets.CHARACTER_TAGS }}
-      - run: |
-          git config user.name "bot"; git config user.email "bot@users.noreply.github.com"
-          git add data/history.json data/characters.json
-          git diff --cached --quiet || (git commit -m "update history" && git push)
+      - name: Save history
+        if: always()                              # also after a failed run, so sent images stay recorded
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: bot-data-${{ github.run_id }}
+      - name: Prune old history caches (keep the newest 3)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --key bot-data- --sort created_at --order desc --limit 100 --json id --jq '.[3:][].id' \
+            | xargs -r -n1 gh cache delete
