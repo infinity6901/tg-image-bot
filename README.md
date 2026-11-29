@@ -137,3 +137,13 @@ disk, otherwise history is lost on restart and images can repeat. Set `PORT` to 
 * **Redeploys and `data/state.json`**: the "already posted today" markers live in `data/`. If your host wipes `data/` on a
   redeploy, the bot assumes that anything scheduled for an hour that has already passed today was posted, so a redeploy never
   causes an immediate extra wallpaper or birthday album (the cost: a redeploy after the posting hour can skip that day's one).
+
+### Hosts where you can't edit the start command (Pterodactyl-style panels)
+
+If the panel runs `python danbooru_tg_bot.py` with no arguments and has no place for custom environment variables:
+
+1. Copy `.env.example` to `.env` next to the script (File Manager) and fill in `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+2. Keep `RUN_MODE=loop`, which makes the bot behave like `--loop` when started without arguments.
+3. Set `TZ` (e.g. `Asia/Kolkata`) in the same file for local log times.
+
+`.env` is git-ignored, so `git pull` on start never overwrites it, and `data/` (history, cache) stays on the server's disk.

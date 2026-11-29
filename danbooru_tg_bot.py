@@ -68,6 +68,8 @@ Setup
      INDEX_MESSAGE_IDS=           # ids of existing index posts to edit (survives redeploys, see README)
      INDEX_PIN=0                  # 1 = pin the first index post when it is created
      TZ=                          # e.g. Asia/Kolkata: timezone for log times, wallpaper and birthdays
+     RUN_MODE=                    # "loop" = behave like --loop when started with no arguments (for hosts
+                                  # whose start command cannot be edited). Default: one batch, then exit.
      MAX_MB=10                    # skip files bigger than this (Telegram photo hard limit: 10)
      DANBOORU_LOGIN= / DANBOORU_API_KEY=    # optional, only if Danbooru rate-limits/blocks you
      DATA_DIR=./data              # put this on a persistent volume if your host has one
@@ -228,8 +230,8 @@ def load_env_file(path: Path) -> None:
             continue
         key, _, val = line.partition("=")
         key, val = key.strip(), val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
-            val = val[1:-1]
+        if val[:1] in ("'", '"') and val.find(val[0], 1) > 0:
+            val = val[1:val.find(val[0], 1)]            # quoted: take what is inside, ignore a trailing comment
         else:
             val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
         if key and key not in os.environ:
@@ -1437,6 +1439,8 @@ def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
 
 def main() -> int:
     load_env_file(Path(__file__).resolve().parent / ".env")
+    if hasattr(time, "tzset"):
+        time.tzset()                                  # pick up TZ=... that came from the .env file
     ap = argparse.ArgumentParser(description="Hourly random Genshin image poster for Telegram")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="post one batch now and exit (default)")
@@ -1446,6 +1450,9 @@ def main() -> int:
     mode.add_argument("--wallpaper", choices=("pc", "mobile"), help="send one wallpaper drop now and exit")
     mode.add_argument("--post-index", action="store_true", help="publish/refresh the character index posts and exit")
     args = ap.parse_args()
+    if not any((args.once, args.loop, args.check, args.dry_run, args.wallpaper, args.post_index)) \
+            and (os.environ.get("RUN_MODE") or "").strip().lower() == "loop":
+        args.loop = True                              # hosts that cannot pass --loop: RUN_MODE=loop
 
     cfg = Config()
     signal.signal(signal.SIGINT, lambda *_: STOP.set())
