@@ -8,7 +8,8 @@
 #
 # SETTINGS: add any of these under Settings > Secrets and variables > Actions > Variables
 # (no code change needed): IMAGES_PER_RUN, RATING, SEND_AS, GENDER, MIN_SCORE, REQUIRE_TAGS,
-# EXCLUDE_TAGS, EXTRA_HASHTAGS, MIN_ASPECT, MAX_ASPECT. Unset/empty = built-in default.
+# EXCLUDE_TAGS, EXTRA_HASHTAGS, MIN_ASPECT, MAX_ASPECT, CHARACTERS, MIN_POSTS, MAX_MB.
+# Unset/empty = built-in default. Full list with explanations: README.md
 name: hourly-post
 on:
   schedule:
@@ -41,6 +42,10 @@ jobs:
           EXTRA_HASHTAGS: ${{ vars.EXTRA_HASHTAGS }}
           MIN_ASPECT: ${{ vars.MIN_ASPECT }}
           MAX_ASPECT: ${{ vars.MAX_ASPECT }}
+          # These three can live in Variables or Secrets (Variables win if both exist)
+          CHARACTERS: ${{ vars.CHARACTERS || secrets.CHARACTERS }}
+          MIN_POSTS: ${{ vars.MIN_POSTS || secrets.MIN_POSTS }}
+          MAX_MB: ${{ vars.MAX_MB || secrets.MAX_MB }}
       - run: |
           git config user.name "bot"; git config user.email "bot@users.noreply.github.com"
           git add data/history.json data/characters.json

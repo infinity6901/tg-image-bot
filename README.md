@@ -1,23 +1,89 @@
 # tg-image-bot
 
-Posts 5 images of random Genshin Impact characters from Danbooru to a Telegram chat or
-channel every hour, deletes the files afterwards, and remembers what it sent so nothing
-repeats. Standard library only (Python 3.8+), built for low-resource free hosts.
+Posts images of random Genshin Impact characters from Danbooru to a Telegram chat or channel
+on a schedule, deletes the files afterwards, and remembers what it sent so nothing repeats.
+Python standard library only (3.8+), built for low-resource free hosts.
+
+Each batch is **one album with one hashtag caption**, from **different characters**, and is
+**all-female or all-male** (never mixed). Example caption:
+`#Mualani #HuTao #Citlali #Kirara #genshin_impact #GenshinImpact`
+
+## Quick start (GitHub Actions, no server)
+
+1. Create a bot with @BotFather and copy its token.
+2. Add the bot as an **admin** of your channel with "Post messages" permission.
+   Private channels need the numeric chat id (`-100...`); public ones can use `@channelname`.
+3. In the repo: Settings → Secrets and variables → Actions → **Secrets**:
+   `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+4. Actions tab → **hourly-post** → **Run workflow** to test. After that it runs by itself.
+
+The workflow commits `data/history.json` back to the repo so nothing is posted twice. Use a
+private repo.
+
+## Settings you can change (GitHub Variables)
+
+Settings → Secrets and variables → Actions → **Variables** → New repository variable.
+Unset or empty means the default. Changes apply on the next run, no code edits needed.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `IMAGES_PER_RUN` | `5` | Images per batch, 1 to 10 (Telegram's album limit). |
+| `GENDER` | `random` | `random`: each batch is all-female or all-male. `female` / `male`: always that one. `any`: no restriction. Applies to the *character*, so gender-bent art of a character is still allowed. |
+| `RATING` | `g` | `g` safe, `s` sensitive, `q` questionable, `e` explicit. Combine with commas (`g,s`) or use `any` for everything. |
+| `SEND_AS` | `photo` | `photo`: compressed preview, best-looking album grid. `document`: original file, uncompressed. |
+| `MIN_SCORE` | `5` | Skip posts scored below this. Raise it (e.g. `30`) for higher quality. |
+| `REQUIRE_TAGS` | `solo` | Tags every image must have, space or comma separated, as many as you like. Checked locally, so Danbooru's 2-tag limit doesn't apply. `none` = no requirement. `-tag` counts as an exclude; metatags like `rating:g` are ignored (use `RATING`). Very rare combinations can leave a batch short. |
+| `EXCLUDE_TAGS` | `ai-generated,ai-assisted,comic,4koma,3koma,2koma` | Tags that disqualify an image. `none` = exclude nothing. |
+| `EXTRA_HASHTAGS` | `#genshin_impact #GenshinImpact` | Appended after the character hashtags. `none` = remove. |
+| `MIN_ASPECT` / `MAX_ASPECT` | `0.6` / `1.2` | Allowed width/height range. Keeps the album grid tidy; widen it to allow tall or wide images. |
+| `CHARACTERS` | all roster characters | Restrict to specific characters, comma separated, e.g. `furina, hu tao, xiao`. List at least `IMAGES_PER_RUN` of them, and at least that many of one gender if `GENDER` isn't `any`. Raw Danbooru tags like `furina_(genshin_impact)` also work. |
+| `MIN_POSTS` | `500` | Skip characters with fewer Danbooru posts than this. Lower it to include rarer characters. |
+| `MAX_MB` | `10` | Skip files larger than this. Telegram photos are capped at 10 MB. |
+
+`CHARACTERS`, `MIN_POSTS` and `MAX_MB` are also read from **Secrets** if you prefer to keep them
+there (Variables win if both exist).
+
+## Secrets
+
+| Secret | Required | Notes |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | yes | From @BotFather. |
+| `TELEGRAM_CHAT_ID` | yes | `@channelname` or numeric id (`-100...`). |
+| `DANBOORU_LOGIN` | no | Your Danbooru **username**. Only needed if Danbooru blocks or rate-limits GitHub's servers. |
+| `DANBOORU_API_KEY` | no | Danbooru profile → API Keys. Use together with `DANBOORU_LOGIN`. |
+
+## Other controls
+
+| I want to... | Do this |
+|---|---|
+| Change how often it posts | Edit the `cron:` line in `.github/workflows/hourly.yml`. Hourly `"7 * * * *"`, every 2 hours `"7 */2 * * *"`, every 30 min `"*/30 * * * *"`. GitHub's minimum is 5 minutes and runs may start a few minutes late. |
+| Post right now | Actions tab → hourly-post → Run workflow. |
+| Pause / resume | Actions tab → hourly-post → "⋯" menu → Disable / Enable workflow. |
+| Allow repeats again | Delete `data/history.json` from the repo. |
+| Refresh the character list and gender cache | Delete `data/characters.json`. It rebuilds on the next run (and refreshes itself weekly). |
+| Check the setup | Run locally: `python danbooru_tg_bot.py --check` (verifies the token, channel admin rights and Danbooru access). |
+
+`INTERVAL_MINUTES` is **not** used on GitHub Actions. It only applies to `--loop` on a server;
+with `--once` the scheduler decides how often the script runs.
+
+## Running it on a server instead
 
 ```
-cp .env.example .env        # fill in TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID
+cp .env.example .env                  # fill in TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID
 python danbooru_tg_bot.py --check     # verify Telegram + Danbooru access
-python danbooru_tg_bot.py --dry-run   # pick and download, send nothing
+python danbooru_tg_bot.py --dry-run   # pick and download, send nothing, record nothing
 python danbooru_tg_bot.py --once      # one batch (for cron / schedulers)
-python danbooru_tg_bot.py --loop      # one batch every INTERVAL_MINUTES
+python danbooru_tg_bot.py --loop      # one batch every INTERVAL_MINUTES (default 60)
 ```
 
-`INTERVAL_MINUTES` only applies to `--loop`. With `--once` (and on GitHub Actions) the schedule
-comes from the scheduler: the `cron:` line in `.github/workflows/hourly.yml`.
+All settings above work as environment variables or in `.env`. Keep `data/` on a persistent
+disk, otherwise history is lost on restart and images can repeat. Set `PORT` to serve a tiny
+"ok" page for hosts that need an open port or an uptime pinger.
 
-Each batch is all-female or all-male (never mixed) and is sent as one album with a single
-hashtag caption. All options are documented at the top of `danbooru_tg_bot.py`. The default rating is `g`
-(safe for work). `data/history.json` must persist between runs, otherwise images can repeat.
+## How it works
 
-`.github/workflows/hourly.yml` runs the bot hourly on GitHub Actions and commits the
-history back to the repo (add the two secrets first; a private repo is recommended).
+- Picks `IMAGES_PER_RUN` different characters, asks Danbooru for random posts of each
+  (character tag + rating = 2 tags), then applies your other filters locally.
+- Downloads to a temp folder, uploads in one `sendMediaGroup` call (streamed from disk, low
+  RAM), then deletes the files. Leftovers from a crashed run are wiped on the next start.
+- Only `data/history.json` (~15 bytes per image) and `data/characters.json` are kept.
