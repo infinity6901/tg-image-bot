@@ -31,7 +31,11 @@ Setup
      SEND_AS=photo                # photo = compressed preview, fast; document = original file
      MIN_SCORE=5                  MIN_POSTS=500   # skip characters with fewer posts than this
      REQUIRE_TAGS=solo            # every picked post must have all of these tags
-     EXCLUDE_TAGS=ai-generated,ai-assisted,comic,4koma,3koma,2koma
+     EXCLUDE_TAGS=ai-generated,ai-assisted,comic,4koma,3koma,2koma   # "none" = no excludes
+     GENDER=random                # random: every batch is all-female OR all-male, never mixed
+                                  # female | male: always that one;  any: no restriction
+     EXTRA_HASHTAGS=#genshin_impact #GenshinImpact   # added to the album caption ("none" = off)
+     MIN_ASPECT=0.6               MAX_ASPECT=1.2   # width/height range, keeps the album grid tidy
      CHARACTERS=                  # comma list to restrict/override, e.g. "furina,hu tao,xiao"
      MAX_MB=10                    # skip files bigger than this (Telegram photo hard limit: 10)
      DANBOORU_LOGIN= / DANBOORU_API_KEY=    # optional, only if Danbooru rate-limits/blocks you
@@ -45,12 +49,14 @@ Run
   python danbooru_tg_bot.py --dry-run    # pick + download, but do not send or record anything
   python danbooru_tg_bot.py --once       # one batch now, then exit  (use with cron / schedulers)
   python danbooru_tg_bot.py --loop       # run forever, one batch every INTERVAL_MINUTES
+
+INTERVAL_MINUTES only matters for --loop. With --once the *scheduler* (cron, GitHub Actions'
+`schedule:` line, ...) decides how often the script runs.
 """
 
 from __future__ import annotations
 
 import argparse
-import html
 import json
 import os
 import random
@@ -122,7 +128,7 @@ FALLBACK_TAGS: List[str] = [
 
 POST_FIELDS = (
     "id,md5,file_ext,file_size,file_url,large_file_url,image_width,image_height,"
-    "rating,score,tag_string,tag_string_artist,is_deleted,is_banned"
+    "rating,score,tag_string,is_deleted,is_banned"
 )
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
 UA = "danbooru-tg-bot/1.0 (+personal hobby bot)"
@@ -165,9 +171,19 @@ def env_int(name: str, default: int, lo: int = 0, hi: int = 10**9) -> int:
         return default
 
 
+def env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
 def env_list(name: str, default: str) -> List[str]:
-    raw = os.environ.get(name)
-    raw = default if raw is None else raw
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        raw = default                    # unset or empty (e.g. an empty GitHub variable) -> default
+    elif raw.lower() == "none":
+        raw = ""                         # explicit "none" -> empty list
     return [t.strip().lower() for t in re.split(r"[,\s]+", raw) if t.strip()]
 
 
@@ -188,6 +204,13 @@ class Config:
         self.min_posts = env_int("MIN_POSTS", 500)
         self.require = set(env_list("REQUIRE_TAGS", "solo"))
         self.exclude = set(env_list("EXCLUDE_TAGS", "ai-generated,ai-assisted,comic,4koma,3koma,2koma"))
+        self.gender = (e("GENDER") or "random").strip().lower()
+        if self.gender not in ("random", "female", "male", "any"):
+            self.gender = "random"
+        tags = (e("EXTRA_HASHTAGS") or "").strip()
+        self.hashtags = "" if tags.lower() == "none" else (tags or "#genshin_impact #GenshinImpact")
+        self.min_aspect = env_float("MIN_ASPECT", 0.6)
+        self.max_aspect = env_float("MAX_ASPECT", 1.2)
         self.only_chars = [c.strip() for c in (e("CHARACTERS") or "").split(",") if c.strip()]
         self.max_bytes = int(float(e("MAX_MB") or 10) * 1024 * 1024)
         if self.send_as == "photo":
@@ -198,7 +221,7 @@ class Config:
         self.danbooru = (e("DANBOORU_URL") or "https://danbooru.donmai.us").rstrip("/")
         self.tg_api = (e("TELEGRAM_API") or "https://api.telegram.org").rstrip("/")
         self.port = env_int("PORT", 0, 0, 65535)
-        self.max_attempts = self.count * 6  # character tries per batch before giving up
+        self.max_attempts = self.count * 10  # character tries per batch before giving up
 
     def check_telegram(self) -> None:
         if not self.token or not self.chat_id:
@@ -418,16 +441,22 @@ def name_to_tag(name: str) -> str:
     return f"{low.replace(' ', '_')}_(genshin_impact)"
 
 
-def get_characters(cfg: Config) -> List[str]:
-    """Danbooru tags of characters to pick from. Validated live and cached for 7 days."""
+def _count_posts(cfg: Config, tags: str) -> int:
+    data = dan_get_json(cfg, "counts/posts.json", {"tags": tags})
+    c = data.get("counts", data) if isinstance(data, dict) else data
+    return int(c.get("posts", 0)) if isinstance(c, dict) else int(c or 0)
+
+
+def get_characters(cfg: Config) -> Dict[str, str]:
+    """{danbooru_tag: 'female' | 'male' | 'unknown'}, validated live and cached for 7 days."""
     names = cfg.only_chars or GENSHIN_NAMES
     candidates = sorted({name_to_tag(n) for n in names})
     cache = cfg.data_dir / "characters.json"
-    key = {"min_posts": cfg.min_posts, "names": candidates}
+    key = {"v": 2, "min_posts": cfg.min_posts, "names": candidates}
     try:
         c = json.loads(cache.read_text(encoding="utf-8"))
-        if c.get("key") == key and time.time() - c.get("ts", 0) < 7 * 86400 and c.get("tags"):
-            return list(c["tags"])
+        if c.get("key") == key and time.time() - c.get("ts", 0) < c.get("ttl", 7 * 86400) and c.get("chars"):
+            return dict(c["chars"])
     except Exception:
         pass
 
@@ -445,20 +474,54 @@ def get_characters(cfg: Config) -> List[str]:
             time.sleep(1)
     except Exception as exc:
         log(f"[WARN] could not validate character tags ({exc})")
-        return candidates if cfg.only_chars else list(FALLBACK_TAGS)
+        return {t: "unknown" for t in (candidates if cfg.only_chars else FALLBACK_TAGS)}
 
     if dropped:
         log(f"[INFO] skipped {len(dropped)} tag(s) with no/too few posts: {', '.join(dropped[:12])}"
             f"{' ...' if len(dropped) > 12 else ''}")
     if not good:
-        return list(FALLBACK_TAGS)
+        return {t: "unknown" for t in FALLBACK_TAGS}
+
+    # Work out each character's gender from how their posts are tagged (1girl vs 1boy).
+    chars: Dict[str, str] = {}
+    fails = 0
+    log(f"[INFO] detecting gender for {len(good)} characters (one-time, cached for a week)...")
+    for tag in good:
+        gender = "unknown"
+        if fails < 3:
+            try:
+                girls = _count_posts(cfg, f"{tag} 1girl")
+                boys = _count_posts(cfg, f"{tag} 1boy")
+                if girls or boys:
+                    gender = "male" if boys > girls else "female"
+                fails = 0
+            except Exception as exc:
+                fails += 1
+                log(f"[WARN] gender lookup failed for {tag}: {exc}")
+            time.sleep(0.25)
+        chars[tag] = gender
+    unknown = sum(1 for g in chars.values() if g == "unknown")
     try:
         cfg.data_dir.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({"ts": time.time(), "key": key, "tags": good}), encoding="utf-8")
+        cache.write_text(json.dumps({
+            "ts": time.time(), "key": key, "chars": chars,
+            "ttl": 86400 if unknown > len(chars) * 0.1 else 7 * 86400,   # retry sooner if incomplete
+        }), encoding="utf-8")
     except OSError:
         pass
-    log(f"[INFO] {len(good)} characters available")
-    return good
+    males = sum(1 for g in chars.values() if g == "male")
+    log(f"[INFO] {len(chars)} characters ({males} male, {len(chars) - males - unknown} female, {unknown} unknown)")
+    return chars
+
+
+def pick_run_gender(cfg: Config, chars: Dict[str, str]) -> str:
+    """Decide the gender for this whole batch so an album never mixes male and female."""
+    if cfg.gender == "any":
+        return "any"
+    enough = [g for g in ("female", "male") if sum(1 for v in chars.values() if v == g) >= cfg.count]
+    if cfg.gender in ("female", "male"):
+        return cfg.gender if cfg.gender in enough else "any"
+    return random.choice(enough) if enough else "any"
 
 
 def pretty_name(tag: str) -> str:
@@ -490,6 +553,8 @@ def choose_variant(cfg: Config, post: dict) -> Optional[Tuple[str, str]]:
     w, h = int(post.get("image_width") or 0), int(post.get("image_height") or 0)
     if not (orig or large) or not w or not h:
         return None
+    if not (cfg.min_aspect <= w / h <= cfg.max_aspect):
+        return None                                       # keeps the album grid tidy
     if cfg.send_as == "photo":
         if max(w, h) / max(1, min(w, h)) > 20:
             return None                                   # Telegram rejects extreme aspect ratios
@@ -503,7 +568,7 @@ def choose_variant(cfg: Config, post: dict) -> Optional[Tuple[str, str]]:
     return (url, ext) if ext in IMAGE_EXTS else None
 
 
-def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict) -> bool:
+def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict, gender: str = "any") -> bool:
     pid = int(post.get("id") or 0)
     if not pid or pid in claimed or hist.seen(pid, str(post.get("md5") or "")):
         return False
@@ -511,10 +576,15 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
         return False
     if int(post.get("score") or 0) < cfg.min_score:
         return False
+    require, exclude = set(cfg.require), set(cfg.exclude)
+    if gender == "female":                       # safety net on top of the character-level gender
+        require.add("1girl")
+        exclude |= {"1boy", "2boys", "multiple_boys"}
+    elif gender == "male":
+        require.add("1boy")
+        exclude |= {"1girl", "2girls", "multiple_girls"}
     tags = set(str(post.get("tag_string") or "").lower().split())
-    if not cfg.require <= tags or (cfg.exclude & tags):
-        return False
-    return True
+    return require <= tags and not (exclude & tags)
 
 
 class Picked:
@@ -529,11 +599,14 @@ class Picked:
     def md5(self) -> str:
         return str(self.post.get("md5") or "")
 
-    def caption(self, cfg: Config) -> str:
-        link = f'<a href="{cfg.danbooru}/posts/{self.pid}">{html.escape(pretty_name(self.char_tag))}</a>'
-        artists = [a for a in str(self.post.get("tag_string_artist") or "").split() if a][:2]
-        credit = f" · art by {html.escape(', '.join(a.replace('_', ' ') for a in artists))}" if artists else ""
-        return link + credit
+
+def hashtag(char_tag: str) -> str:
+    return "#" + re.sub(r"[\W_]+", "", pretty_name(char_tag))
+
+
+def make_caption(cfg: Config, items: List[Picked]) -> str:
+    """e.g. '#Mualani #HuTao #Citlali #genshin_impact #GenshinImpact'"""
+    return " ".join([hashtag(i.char_tag) for i in items] + ([cfg.hashtags] if cfg.hashtags else []))
 
 
 # --------------------------------------------------------------------------------------
@@ -541,13 +614,16 @@ class Picked:
 # --------------------------------------------------------------------------------------
 
 def send_batch(cfg: Config, hist: History, items: List[Picked]) -> int:
-    """Send items to Telegram (album, falling back to one-by-one). Returns number delivered."""
+    """Send items to Telegram as ONE album with ONE caption (falls back to one by one)."""
     kind = "photo" if cfg.send_as == "photo" else "document"
     sent = 0
     if len(items) >= 2:
         media, files = [], []
         for i, it in enumerate(items):
-            media.append({"type": kind, "media": f"attach://f{i}", "caption": it.caption(cfg), "parse_mode": "HTML"})
+            entry = {"type": kind, "media": f"attach://f{i}"}
+            if i == 0:                                   # Telegram shows a caption under the whole
+                entry["caption"] = make_caption(cfg, items)   # album only if exactly one item has one
+            media.append(entry)
             files.append((f"f{i}", f"{it.pid}.{it.ext}", it.path))
         try:
             tg_call(cfg, "sendMediaGroup", {"chat_id": cfg.chat_id, "media": json.dumps(media)}, files)
@@ -559,7 +635,7 @@ def send_batch(cfg: Config, hist: History, items: List[Picked]) -> int:
     for it in items:
         try:
             tg_call(cfg, "send" + kind.capitalize(), {
-                "chat_id": cfg.chat_id, "caption": it.caption(cfg), "parse_mode": "HTML",
+                "chat_id": cfg.chat_id, "caption": make_caption(cfg, [it]),
             }, [(kind, f"{it.pid}.{it.ext}", it.path)])
             hist.add(it.pid, it.md5)
             sent += 1
@@ -578,11 +654,14 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False) -> int:
     tmp_root.mkdir(parents=True, exist_ok=True)
     picked: List[Picked] = []
     try:
-        chars = get_characters(cfg)
-        if not chars:
+        all_chars = get_characters(cfg)
+        if not all_chars:
             log("[ERROR] no characters available")
             return 0
+        gender = pick_run_gender(cfg, all_chars)
+        chars = [t for t, g in all_chars.items() if gender == "any" or g == gender]
         random.shuffle(chars)
+        log(f"[INFO] this batch: {gender} characters ({len(chars)} to choose from)")
         claimed: Set[int] = set()
         attempts = 0
         queue = list(chars)
@@ -602,7 +681,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False) -> int:
                 continue
             random.shuffle(posts)
             for post in posts:
-                if not post_is_acceptable(cfg, hist, claimed, post):
+                if not post_is_acceptable(cfg, hist, claimed, post, gender):
                     continue
                 variant = choose_variant(cfg, post)
                 if not variant:

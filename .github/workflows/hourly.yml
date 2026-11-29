@@ -1,6 +1,14 @@
 # Optional: run the bot hourly on GitHub Actions instead of a server.
 # Put TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Settings > Secrets and variables > Actions.
 # history.json is committed back to the repo so nothing is posted twice. Use a PRIVATE repo.
+#
+# HOW OFTEN IT RUNS is the `cron:` line below (INTERVAL_MINUTES is only for `--loop` on a server).
+#   every hour: "7 * * * *"   every 2 hours: "7 */2 * * *"   every 30 min: "*/30 * * * *"
+# (GitHub's minimum is every 5 minutes, and runs can start a few minutes late.)
+#
+# SETTINGS: add any of these under Settings > Secrets and variables > Actions > Variables
+# (no code change needed): IMAGES_PER_RUN, RATING, SEND_AS, GENDER, MIN_SCORE, REQUIRE_TAGS,
+# EXCLUDE_TAGS, EXTRA_HASHTAGS, MIN_ASPECT, MAX_ASPECT. Unset/empty = built-in default.
 name: hourly-post
 on:
   schedule:
@@ -21,6 +29,18 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DATA_DIR: data
+          DANBOORU_LOGIN: ${{ secrets.DANBOORU_LOGIN }}
+          DANBOORU_API_KEY: ${{ secrets.DANBOORU_API_KEY }}
+          IMAGES_PER_RUN: ${{ vars.IMAGES_PER_RUN }}
+          RATING: ${{ vars.RATING }}
+          SEND_AS: ${{ vars.SEND_AS }}
+          GENDER: ${{ vars.GENDER }}
+          MIN_SCORE: ${{ vars.MIN_SCORE }}
+          REQUIRE_TAGS: ${{ vars.REQUIRE_TAGS }}
+          EXCLUDE_TAGS: ${{ vars.EXCLUDE_TAGS }}
+          EXTRA_HASHTAGS: ${{ vars.EXTRA_HASHTAGS }}
+          MIN_ASPECT: ${{ vars.MIN_ASPECT }}
+          MAX_ASPECT: ${{ vars.MAX_ASPECT }}
       - run: |
           git config user.name "bot"; git config user.email "bot@users.noreply.github.com"
           git add data/history.json data/characters.json
