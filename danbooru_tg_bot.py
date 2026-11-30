@@ -56,13 +56,16 @@ Setup
                                   # 0 = every candidate equally likely. Try 0.5 (gentle) .. 2 (strong).
      ARTIST_CREDIT=1              # 1 = add "🎨 artist" links (to the Danbooru post) under the hashtags
      WALLPAPER_PER_DAY=1          # 0 = off. Uncompressed wallpaper document(s) sent this many times a day
-     WALLPAPER_HOUR=9             # local hour of the first drop (see TZ); later drops are spread evenly
+     WALLPAPER_HOUR=9             # time of the first drop (see TZ): 9, 06:30, 6:30 am, 18:45 ... later drops
+                                  # are spread evenly through the day
+     WALLPAPER_SEND=both          # both = a preview PHOTO album, then the original FILES (named to match);
+                                  # document = only the original files
      WALLPAPER_TYPE=pc            # pc = wide (16:9-ish) | mobile = tall (9:16-ish)
      WALLPAPER_COUNT=1            # images per drop (1-5)
      WALLPAPER_MAX_MB=8           # skip originals bigger than this
      WALLPAPER_MIN_PX=1920        # long side must be at least this
      BIRTHDAYS=1                  # 1 = on a character's birthday post a solo spotlight album
-     BIRTHDAY_HOUR=8              # local hour it is posted
+     BIRTHDAY_HOUR=8              # time it is posted: 8, 08:15, 8:15 am ...
      BIRTHDAY_IMAGES=5            # images in the spotlight album (1-10)
      INDEX_POSTS=0                # 1 = keep Female / Male / Other #hashtag index posts up to date
      INDEX_MESSAGE_IDS=           # ids of existing index posts to edit (survives redeploys, see README)
@@ -265,6 +268,25 @@ def env_list(name: str, default: str) -> List[str]:
     return [t.strip().lower() for t in re.split(r"[,\s]+", raw) if t.strip()]
 
 
+def parse_clock(name: str, default_min: int) -> int:
+    """Time of day from an env var -> minutes after midnight.
+    Accepts 9, 09:30, 6:30, 6.30, 6:30 am, 6:30pm, 18:45, 12 am (midnight), 12 pm (noon)."""
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default_min
+    m = re.fullmatch(r"(\d{1,2})(?:[:.](\d{2}))?\s*([ap])?\.?(?:m\.?)?", raw)
+    if m:
+        hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+        if minute < 60:
+            if ampm and 1 <= hour <= 12:
+                return (hour % 12 + (12 if ampm == "p" else 0)) * 60 + minute
+            if not ampm and hour <= 23:
+                return hour * 60 + minute
+    log(f"[WARN] {name}='{raw}' is not a time (use 9, 06:30, 6:30 am or 18:45); "
+        f"using {default_min // 60:02d}:{default_min % 60:02d}")
+    return default_min
+
+
 class Config:
     def __init__(self) -> None:
         e = os.environ.get
@@ -307,15 +329,18 @@ class Config:
         self.score_power = env_float("SCORE_WEIGHT", 1.0)
         self.artist_credit = (e("ARTIST_CREDIT") or "1").strip().lower() not in ("0", "false", "no", "off")
         self.wp_per_day = env_int("WALLPAPER_PER_DAY", 1, 0, 6)
-        self.wp_hour = env_int("WALLPAPER_HOUR", 9, 0, 23)
+        self.wp_minute = parse_clock("WALLPAPER_HOUR", 9 * 60)          # minutes after midnight
         self.wp_type = (e("WALLPAPER_TYPE") or "pc").strip().lower()
         if self.wp_type not in ("pc", "mobile"):
             self.wp_type = "pc"
         self.wp_count = env_int("WALLPAPER_COUNT", 1, 1, 5)
+        self.wp_send = (e("WALLPAPER_SEND") or "both").strip().lower()
+        if self.wp_send not in ("both", "document"):
+            self.wp_send = "both"
         self.wp_max_bytes = int(env_float("WALLPAPER_MAX_MB", 8) * 1024 * 1024)
         self.wp_min_px = env_int("WALLPAPER_MIN_PX", 1920, 0, 20000)
         self.birthdays = (e("BIRTHDAYS") or "1").strip().lower() not in ("0", "false", "no", "off")
-        self.bday_hour = env_int("BIRTHDAY_HOUR", 8, 0, 23)
+        self.bday_minute = parse_clock("BIRTHDAY_HOUR", 8 * 60)
         self.bday_count = env_int("BIRTHDAY_IMAGES", 5, 1, 10)
         self.index_posts = (e("INDEX_POSTS") or "0").strip().lower() in ("1", "true", "yes", "on")
         self.index_ids = [int(x) for x in re.findall(r"\d+", e("INDEX_MESSAGE_IDS") or "")]
@@ -872,6 +897,7 @@ class Picked:
     def __init__(self, post: dict, char_tag: str, path: Path, ext: str, tag: str = "") -> None:
         self.post, self.char_tag, self.path, self.ext = post, char_tag, path, ext
         self.tag = tag or char_tag          # the Danbooru tag it was found under (has the "(series)")
+        self.preview_path: Optional[Path] = None    # wallpapers: the photo shown above the original file
 
     @property
     def pid(self) -> int:
@@ -1104,12 +1130,14 @@ def local_today() -> str:
 
 
 def wallpaper_slots(cfg: Config) -> List[int]:
+    """Minutes after midnight of today's drops, spread evenly from WALLPAPER_HOUR."""
     n = cfg.wp_per_day
-    return sorted((cfg.wp_hour + i * 24 // n) % 24 for i in range(n)) if n > 0 else []
+    return sorted((cfg.wp_minute + i * 1440 // n) % 1440 for i in range(n)) if n > 0 else []
 
 
 def schedule_due(state: State, key: str, slots: List[int], hour: int) -> bool:
-    """True if the next unposted slot of today has arrived. A fresh state (data/ wiped by a redeploy)
+    """`hour` is the current time in minutes after midnight. True if the next unposted slot of today has
+    arrived. A fresh state (data/ wiped by a redeploy)
     counts the slots already passed as done, so a redeploy never triggers an immediate extra post."""
     today = local_today()
     rec = state.get(key)
@@ -1146,6 +1174,104 @@ def wallpaper_variant(cfg: Config, post: dict, kind: str) -> Optional[Tuple[str,
     else:
         ok = 0.45 <= ratio <= 0.65 and h >= cfg.wp_min_px
     return (url, ext) if ok else None
+
+
+def wallpaper_filename(it: Picked, kind: str, idx: int, total: int, ext: str) -> str:
+    """'03_HuTao_pc_7109598.png'. The preview photo and its original file share the same stem, and the
+    number follows the order of the previews (it is left out for a single wallpaper)."""
+    name = re.sub(r"[\W_]+", "", pretty_name(it.char_tag)) or "wallpaper"
+    stem = f"{name}_{kind}_{it.pid}"
+    return (f"{idx:02d}_{stem}" if total > 1 else stem) + "." + ext
+
+
+def _wallpaper_preview(cfg: Config, post: dict, orig_url: str, orig_path: Path,
+                       tmp_root: Path) -> Optional[Path]:
+    """The photo shown above the original: Danbooru's sample version (small, always a valid Telegram photo)."""
+    limit = 10 * 1024 * 1024                                   # Telegram photo size limit
+    large = post.get("large_file_url") or ""
+    lext = Path(urllib.parse.urlparse(large).path).suffix.lstrip(".").lower()
+    if large and large != orig_url and lext in IMAGE_EXTS:
+        dest = tmp_root / f"{int(post['id'])}_preview.{lext}"
+        try:
+            download_file(cfg, large, dest, limit)
+            return dest
+        except Exception as exc:
+            log(f"[SKIP] wallpaper post {post['id']}: preview failed ({exc})")
+            return None
+    w, h = int(post.get("image_width") or 0), int(post.get("image_height") or 0)
+    if orig_path.stat().st_size <= limit and w + h <= 10000:   # a small original is its own preview
+        return orig_path
+    log(f"[SKIP] wallpaper post {post['id']}: no usable preview")
+    return None
+
+
+def _send_files(cfg: Config, kind: str, files: List[Tuple[Path, str]], caption: str,
+                reply_to: Optional[int] = None) -> Tuple[List[bool], Optional[int]]:
+    """Send files (path, filename) as ONE album (single message if only one); caption under the album.
+    Falls back to one message each if the album is refused. Returns (delivered flags, first message id)."""
+    base = {"chat_id": cfg.chat_id}
+    if reply_to:
+        base["reply_parameters"] = json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})
+    if len(files) >= 2:
+        media, up = [], []
+        for i, (path, fname) in enumerate(files):
+            entry = {"type": kind, "media": f"attach://f{i}"}
+            if i == 0:
+                entry["caption"] = caption
+                entry["parse_mode"] = "HTML"
+            media.append(entry)
+            up.append((f"f{i}", fname, path))
+        try:
+            res = tg_call(cfg, "sendMediaGroup", {**base, "media": json.dumps(media)}, up)
+            mid = int(res[0]["message_id"]) if isinstance(res, list) and res else None
+            return [True] * len(files), mid
+        except TelegramError as exc:
+            log(f"[WARN] {kind} album failed ({exc.desc}); sending one by one")
+    flags: List[bool] = []
+    first: Optional[int] = None
+    for i, (path, fname) in enumerate(files):
+        fields = dict(base)
+        if i == 0:
+            fields["caption"] = caption
+            fields["parse_mode"] = "HTML"
+        try:
+            res = tg_call(cfg, "send" + kind.capitalize(), fields, [(kind, fname, path)])
+            flags.append(True)
+            if first is None and isinstance(res, dict) and res.get("message_id"):
+                first = int(res["message_id"])
+        except TelegramError as exc:
+            log(f"[WARN] {fname} not sent: {exc}")
+            flags.append(False)
+    return flags, first
+
+
+def send_wallpapers(cfg: Config, hist: History, items: List[Picked], kind: str) -> int:
+    """WALLPAPER_SEND=both: preview photo album (hashtags) + the original files as a reply, named to match.
+    WALLPAPER_SEND=document: only the original files."""
+    total = len(items)
+    title = "🖼 " + ("PC" if kind == "pc" else "Mobile") + " wallpaper"
+    both = cfg.wp_send == "both"
+    photo_ok = [False] * total
+    reply_to: Optional[int] = None
+    if both:
+        files = [(it.preview_path or it.path,
+                  wallpaper_filename(it, kind, i + 1, total, (it.preview_path or it.path).suffix.lstrip(".")))
+                 for i, it in enumerate(items)]
+        note = "⬇️ original below" if total == 1 else f"⬇️ originals below (01–{total:02d})"
+        photo_ok, reply_to = _send_files(cfg, "photo", files, make_caption(cfg, items, title) + "\n" + note)
+    docs = [(it.path, wallpaper_filename(it, kind, i + 1, total, it.ext)) for i, it in enumerate(items)]
+    if both:
+        if total == 1:
+            dcaption = "📎 " + html.escape(pretty_name(items[0].char_tag)) + " · original file"
+        else:
+            dcaption = "📎 " + " · ".join(f"{i + 1:02d} {html.escape(pretty_name(it.char_tag))}"
+                                         for i, it in enumerate(items))
+    else:
+        dcaption = make_caption(cfg, items, title)
+    doc_ok, _ = _send_files(cfg, "document", docs, dcaption, reply_to)
+    delivered = [a or b for a, b in zip(photo_ok, doc_ok)]
+    hist.add_many([(it.pid, it.md5) for it, ok in zip(items, delivered) if ok])
+    return sum(delivered)
 
 
 def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
@@ -1186,18 +1312,25 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
                 except Exception as exc:
                     log(f"[SKIP] wallpaper post {post['id']}: {exc}")
                     continue
+                preview: Optional[Path] = None
+                if cfg.wp_send == "both":
+                    preview = _wallpaper_preview(cfg, post, url, dest, tmp_root)
+                    if preview is None:
+                        dest.unlink(missing_ok=True)
+                        continue
                 claimed.add(int(post["id"]))
                 used.add(label)
                 log(f"[WALLPAPER] {label} -> post {post['id']} ({dest.stat().st_size // 1024} KB)")
-                picked.append(Picked(post, label, dest, ext, tag))
+                item = Picked(post, label, dest, ext, tag)
+                item.preview_path = preview
+                picked.append(item)
                 break
         if not picked:
             log(f"[WARN] no {kind} wallpaper found this time")
             return 0
         if dry_run:
             return len(picked)
-        n = send_batch(cfg, hist, picked, prefix="🖼 " + ("PC" if kind == "pc" else "Mobile") + " wallpaper",
-                       as_kind="document")
+        n = send_wallpapers(cfg, hist, picked, kind)
         log(f"[DONE] sent {n}/{len(picked)} wallpaper(s) to Telegram")
         return n
     finally:
@@ -1326,15 +1459,28 @@ def update_index(cfg: Config, state: State, chars: Dict[str, dict]) -> None:
         + "  (set INDEX_MESSAGE_IDS to this so a redeploy edits them instead of re-posting)")
 
 
-def run_extras(cfg: Config, hist: History, state: State) -> None:
-    """Called after each batch in --loop: wallpaper, birthdays, index. Never raises."""
+_EXTRA_TRIED: Dict[str, float] = {}
+
+
+def _retry_ok(key: str, tick: bool) -> bool:
+    """Between batches (tick=True) a failed wallpaper/birthday attempt is retried at most every 10 minutes."""
+    if tick and time.time() - _EXTRA_TRIED.get(key, 0.0) < 600:
+        return False
+    _EXTRA_TRIED[key] = time.time()
+    return True
+
+
+def run_extras(cfg: Config, hist: History, state: State, tick: bool = False) -> None:
+    """Wallpaper, birthdays, index. Called after each batch in --loop, and (tick=True) every minute in
+    between so scheduled posts go out at their exact minute. Never raises."""
     lt = time.localtime()
+    now_min = lt.tm_hour * 60 + lt.tm_min
     try:
         chars = apply_gender_overrides(cfg, get_characters(cfg))
     except Exception as exc:
         log(f"[WARN] extras skipped: {exc}")
         return
-    if cfg.wp_per_day > 0 and schedule_due(state, "wp", wallpaper_slots(cfg), lt.tm_hour):
+    if cfg.wp_per_day > 0 and schedule_due(state, "wp", wallpaper_slots(cfg), now_min) and _retry_ok("wp", tick):
         try:
             if run_wallpaper(cfg, hist, chars, cfg.wp_type):
                 mark_slot_done(state, "wp")
@@ -1348,12 +1494,14 @@ def run_extras(cfg: Config, hist: History, state: State) -> None:
             if not isinstance(rec, dict):
                 # no record yet (first run, or a redeploy wiped data/): if the posting hour has already
                 # passed today, assume today's birthdays were posted earlier instead of re-posting them
-                rec = {"date": today, "done": todays if lt.tm_hour >= cfg.bday_hour else []}
+                rec = {"date": today, "done": todays if now_min >= cfg.bday_minute else []}
                 state.set("bday", rec)
             elif rec.get("date") != today:
                 rec = {"date": today, "done": []}
                 state.set("bday", rec)
-            if lt.tm_hour >= cfg.bday_hour:
+            if now_min >= cfg.bday_minute and any(
+                    l not in rec["done"] for l in birthday_labels(chars, time.strftime("%m-%d"), _is_leap(lt.tm_year))
+            ) and _retry_ok("bday", tick):
                 for label in birthday_labels(chars, time.strftime("%m-%d"), _is_leap(lt.tm_year)):
                     if label in rec["done"] or STOP.is_set():
                         continue
@@ -1363,7 +1511,7 @@ def run_extras(cfg: Config, hist: History, state: State) -> None:
                         state.set("bday", rec)
         except Exception as exc:
             log(f"[ERROR] birthday post failed: {exc}")
-    if cfg.index_posts:
+    if cfg.index_posts and not tick:
         try:
             update_index(cfg, state, chars)
         except Exception as exc:
@@ -1500,7 +1648,13 @@ def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
         now = time.time()
         if next_run <= now:                            # fell behind (e.g. host slept): don't burst
             next_run = now + interval
-        STOP.wait(max(0, next_run - time.time()))
+        while not STOP.is_set():                       # sleep in 1-minute steps so scheduled posts
+            remaining = next_run - time.time()         # (wallpapers, birthdays) fire at their exact minute
+            if remaining <= 0:
+                break
+            STOP.wait(min(remaining, 60.5 - time.time() % 60))     # wake just after each clock minute
+            if state is not None and not STOP.is_set() and time.time() < next_run - 1:
+                run_extras(cfg, hist, state, tick=True)
 
 
 def main() -> int:

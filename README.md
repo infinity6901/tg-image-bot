@@ -49,11 +49,12 @@ This is the short version. **Every setting in every state (unset, empty, valid, 
 | `SCORE_WEIGHT` | `1` | Higher-scored posts are picked more often (weight = score^this). `0` = all candidates equally likely; `0.5` gentle, `2` strong. No extra API calls. |
 | `ARTIST_CREDIT` | `1` | `1` = add a `🎨 artist` line under the hashtags; each name links to the post on Danbooru. `0` = off. |
 | `WALLPAPER_PER_DAY` | `1` | Uncompressed wallpaper **documents** sent this many times a day (`0` = off, max 6). Drops use your local time (set `TZ`). |
-| `WALLPAPER_HOUR` | `9` | Local hour of the first drop; with several per day they are spread evenly (e.g. 3/day at 9 = 01:00, 09:00, 17:00). |
+| `WALLPAPER_HOUR` | `9` | Time of the first drop: `9`, `06:30`, `6:30 am`, `18:45`. With several per day they are spread evenly (3/day at 06:30 = 06:30, 14:30, 22:30). |
+| `WALLPAPER_SEND` | `both` | `both` = preview **photo** album, then the original **files** as a reply; `document` = only the original files. |
 | `WALLPAPER_TYPE` | `pc` | `pc` = wide (about 16:9) or `mobile` = tall (about 9:16). |
 | `WALLPAPER_COUNT` / `WALLPAPER_MAX_MB` / `WALLPAPER_MIN_PX` | `1` / `8` / `1920` | Images per drop, largest original accepted, minimum long side in pixels. Originals count against your host's traffic cap. |
 | `BIRTHDAYS` | `1` | On a character's birthday the bot posts a solo spotlight album (`🎂 #Name`) once that day. `0` = off. Table: `BIRTHDAYS` in the script (Bennett's Feb 29 is used on Feb 28 in non-leap years). |
-| `BIRTHDAY_HOUR` / `BIRTHDAY_IMAGES` | `8` / `5` | Local hour it is posted, and how many images (1-10). |
+| `BIRTHDAY_HOUR` / `BIRTHDAY_IMAGES` | `8` / `5` | Time it is posted (same formats as `WALLPAPER_HOUR`, e.g. `08:15`), and how many images (1-10). |
 | `INDEX_POSTS` | `0` | `1` = keep Female / Male / Other `#hashtag` index posts in the chat up to date (edited when characters change). |
 | `INDEX_MESSAGE_IDS` | empty | Ids of existing index posts (printed in the log as `[INDEX] ... ids: ...`). Set this so a redeploy edits them instead of posting new copies. |
 | `INDEX_PIN` | `0` | `1` = pin the first index post when it is created. |
@@ -135,7 +136,8 @@ disk, otherwise history is lost on restart and images can repeat. Set `PORT` to 
 
 ### Extras: wallpapers, birthdays, index
 
-* **Wallpaper drops** run inside `--loop` after a batch, at or after `WALLPAPER_HOUR` (checked every `INTERVAL_MINUTES`).
+* **Wallpaper drops** run inside `--loop` after a batch, at `WALLPAPER_HOUR` (to the minute; the loop wakes every clock minute to check, so `06:30` means 06:30).
+  With `WALLPAPER_SEND=both` the drop is two messages: an album of preview photos with the caption and hashtags, then an album of the original files replying to it. File names match the previews: `01_Furina_pc_3465603.jpg`, `02_HuTao_pc_9045607.jpg` ... (`<number>_<Name>_<pc|mobile>_<post id>`; the number is left out for a single wallpaper). The caption of the files lists the same numbers, so preview 02 is file 02.
   Test one now with `python danbooru_tg_bot.py --wallpaper pc` (or `mobile`).
 * **Birthdays** use the in-game profile dates. Characters whose date could not be confirmed are not in the table.
 * **Index posts**: `python danbooru_tg_bot.py --post-index` publishes them once; with `INDEX_POSTS=1` they are refreshed
@@ -257,7 +259,8 @@ Uncompressed original files, posted as documents, at or after the set hour (chec
 | Setting | Default | Valid values | Other states and notes |
 |---|---|---|---|
 | `WALLPAPER_PER_DAY` | `1` | `0` to `6` | `0` turns the feature off. With `2` or more the drops are spread evenly through the day starting at `WALLPAPER_HOUR` (`2` with hour `9` means 09:00 and 21:00). Not a number: `1`. |
-| `WALLPAPER_HOUR` | `9` | `0` to `23` (in your `TZ`) | Clamped. |
+| `WALLPAPER_HOUR` | `9` | A time in your `TZ`: `9`, `06:30`, `6:30 am`, `6:30pm`, `18:45`, `12 am` (midnight) | Not a time (`25`, `7:99`, text): warning and `09:00`. Despite the name it takes minutes too. |
+| `WALLPAPER_SEND` | `both` | `both`, `document` | `both`: preview photos (Danbooru's sample size, always a valid Telegram photo) plus the original files with matching names. `document`: originals only. Other: `both`. |
 | `WALLPAPER_TYPE` | `pc` | `pc` (wide), `mobile` (tall) | Other: `pc`. |
 | `WALLPAPER_COUNT` | `1` | `1` to `5` | Images per drop. |
 | `WALLPAPER_MAX_MB` | `8` | A number | Larger originals are skipped. |
@@ -270,7 +273,7 @@ On a character's in-game birthday the bot posts a solo spotlight album, for char
 | Setting | Default | Valid values | Other states and notes |
 |---|---|---|---|
 | `BIRTHDAYS` | on | `0`, `false`, `no`, `off` to turn off | Any other value keeps it on. |
-| `BIRTHDAY_HOUR` | `8` | `0` to `23` (your `TZ`) | Clamped. Posted by the first batch at or after this hour that day. |
+| `BIRTHDAY_HOUR` | `8` | Same time formats as `WALLPAPER_HOUR` (`8`, `08:15`, `8:15 am`) | Not a time: warning and `08:00`. Posted at that minute (loop) or by the first run at or after it (`--once`). |
 | `BIRTHDAY_IMAGES` | `5` | `1` to `10` | Clamped. |
 
 ### Index posts (loop mode, or `--post-index`)
