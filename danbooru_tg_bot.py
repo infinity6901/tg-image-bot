@@ -1370,6 +1370,9 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict) -> int:
                 time.sleep(2)
                 continue
             time.sleep(1)
+            ok = [p for p in posts if post_is_acceptable(cfg, hist, claimed, p, set(tags))]
+            log(f"[INFO] {label} ({tag}): {len(posts)} posts fetched, {len(ok)} pass the filters, "
+                f"{sum(1 for p in ok if choose_variant(cfg, p))} sendable")
             while len(picked) < cfg.bday_count:
                 item = _pick_from(cfg, hist, claimed, posts, tmp_root, label, tag, set(tags))
                 if not item:
