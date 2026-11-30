@@ -420,7 +420,7 @@ class Config:
         self.tg_api = (e("TELEGRAM_API") or "https://api.telegram.org").rstrip("/")
         self.port = env_int("PORT", 0, 0, 65535)
         self.admin_ids = {int(x) for x in re.findall(r"\d+", e("ADMIN_USER_ID") or "")}
-        self.backup_gist_id = (e("BACKUP_GIST_ID") or "").strip()
+        self.backup_gist_id = (e("BACKUP_GIST_ID") or "").strip().rstrip("/").rsplit("/", 1)[-1]
         self.github_token = (e("GITHUB_TOKEN") or "").strip()
         self.backup_gist_file = (e("BACKUP_GIST_FILE") or "bot_backup.json").strip() or "bot_backup.json"
         self.backup_hours = env_float("BACKUP_INTERVAL_HOURS", 12.0)
@@ -2271,6 +2271,21 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
                 cfg.gender_max_streak = max(0, min(100, int(ov["max_streak"])))
             except (TypeError, ValueError):
                 pass
+        if "fav_chance" in ov:
+            try:
+                cfg.fav_chance = max(0, min(100, int(ov["fav_chance"])))
+            except (TypeError, ValueError):
+                pass
+        if "fav_min" in ov:
+            try:
+                cfg.fav_min = max(0, min(10, int(ov["fav_min"])))
+            except (TypeError, ValueError):
+                pass
+        if "fav_max" in ov:
+            try:
+                cfg.fav_max = max(0, min(10, int(ov["fav_max"])))
+            except (TypeError, ValueError):
+                pass
         if "rating" in ov:
             raw_r = str(ov["rating"]).strip().lower()
             if raw_r in ("any", "all"):
@@ -2329,6 +2344,18 @@ def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool
         if not v.isdigit() or not (0 <= int(v) <= 100):
             return False, "max_streak must be 0..100 (0 = no cap)"
         ov["max_streak"] = int(v)
+    elif k == "fav_chance":
+        if not v.isdigit() or not (0 <= int(v) <= 100):
+            return False, "fav_chance must be 0..100 (%)"
+        ov["fav_chance"] = int(v)
+    elif k == "fav_min":
+        if not v.isdigit() or not (0 <= int(v) <= 10):
+            return False, "fav_min must be 0..10"
+        ov["fav_min"] = int(v)
+    elif k == "fav_max":
+        if not v.isdigit() or not (0 <= int(v) <= 10):
+            return False, "fav_max must be 0..10"
+        ov["fav_max"] = int(v)
     elif k == "rating":
         if v in ("any", "all"):
             ov["rating"] = "any"
@@ -2342,7 +2369,7 @@ def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool
                 return False, "rating must be g, s, q, e (comma-separated) or any"
             ov["rating"] = ",".join(parsed)
     else:
-        return False, "Allowed keys: interval, count, rating, gender, female_chance, male_chance, max_streak, min_score"
+        return False, "Allowed keys: interval, count, rating, gender, female_chance, male_chance, max_streak, min_score, fav_chance, fav_min, fav_max"
     state.set("overrides", ov)
     apply_state_overrides(cfg, state)
     return True, f"Updated <b>{html.escape(k)}</b> → <code>{html.escape(str(ov.get(k, ov.get('female_chance', v))))}</code>"
@@ -2505,6 +2532,7 @@ def _build_config_view(cfg: Config, state: State) -> str:
         f"• <code>female_chance</code>: <b>{cfg.female_chance}%</b>{_mark('female_chance')}",
         f"• <code>max_streak</code>: <b>{cfg.gender_max_streak}</b>{_mark('max_streak')}",
         f"• <code>min_score</code>: <b>{cfg.min_score}</b>{_mark('min_score')}",
+        f"• <code>fav_chance</code>: <b>{cfg.fav_chance}%</b>{_mark('fav_chance')} · <code>fav_min</code>/<code>fav_max</code>: <b>{cfg.fav_min}–{cfg.fav_max}</b>{_mark('fav_min')}{_mark('fav_max')}",
         f"• <code>self_update</code>: <b>{'ON' if _env_on('SELF_UPDATE') else 'OFF'}</b> ({env_float('SELF_UPDATE_HOURS', 6):g}h)",
         "",
         "Change live: <code>/set interval 240</code>",
@@ -2833,20 +2861,53 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                     if not args:
                         _send_admin_msg(cfg, chat_id, _build_favs_view(cfg))
                     elif args[0].lower() == "add" and len(args) >= 2:
-                        weight = 1.0
-                        name_tokens = args[1:]
-                        if len(name_tokens) >= 2:
-                            try:
-                                weight = float(name_tokens[-1])
-                                name_tokens = name_tokens[:-1]
-                            except ValueError:
-                                pass
-                        cname = " ".join(name_tokens).strip().lower()
+                        raw_add = " ".join(args[1:]).strip()
                         favs = dict(cfg.favorites)
-                        favs[cname] = max(0.1, weight)
-                        state.set("favorites_override", favs)
-                        apply_state_overrides(cfg, state)
-                        _send_admin_msg(cfg, chat_id, f"⭐ Added favorite <b>{html.escape(cname.title())}</b> (weight {favs[cname]:g}).")
+                        added_msgs: List[str] = []
+                        if "=" in raw_add or "," in raw_add:
+                            for entry in re.split(r"[,;]+", raw_add):
+                                entry = entry.strip()
+                                if not entry:
+                                    continue
+                                if "=" in entry:
+                                    cname, _, w_str = entry.partition("=")
+                                    cname = cname.strip().lower()
+                                    try:
+                                        w = float(w_str.strip()) if w_str.strip() else 1.0
+                                    except ValueError:
+                                        w = 1.0
+                                else:
+                                    toks = entry.split()
+                                    w = 1.0
+                                    if len(toks) >= 2:
+                                        try:
+                                            w = float(toks[-1])
+                                            toks = toks[:-1]
+                                        except ValueError:
+                                            pass
+                                    cname = " ".join(toks).strip().lower()
+                                if cname:
+                                    favs[cname] = max(0.1, w)
+                                    added_msgs.append(f"<b>{html.escape(cname.title())}</b> ({favs[cname]:g})")
+                        else:
+                            weight = 1.0
+                            name_tokens = args[1:]
+                            if len(name_tokens) >= 2:
+                                try:
+                                    weight = float(name_tokens[-1])
+                                    name_tokens = name_tokens[:-1]
+                                except ValueError:
+                                    pass
+                            cname = " ".join(name_tokens).strip().lower()
+                            if cname:
+                                favs[cname] = max(0.1, weight)
+                                added_msgs.append(f"<b>{html.escape(cname.title())}</b> ({favs[cname]:g})")
+                        if added_msgs:
+                            state.set("favorites_override", favs)
+                            apply_state_overrides(cfg, state)
+                            _send_admin_msg(cfg, chat_id, "⭐ Updated favorites: " + ", ".join(added_msgs))
+                        else:
+                            _send_admin_msg(cfg, chat_id, "Usage: <code>/fav add furina=3</code> or <code>/fav add furina 3</code>")
                     elif args[0].lower() in ("del", "rm", "remove") and len(args) >= 2:
                         cname = " ".join(args[1:]).strip().lower()
                         favs = dict(cfg.favorites)
