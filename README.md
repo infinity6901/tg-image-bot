@@ -324,3 +324,5 @@ The bundled GitHub Actions workflow passes through only: `TELEGRAM_BOT_TOKEN`, `
 - **Sample values copied from `.env.example`.** Lines like `FAVORITES=furina=3, hu tao=2` there are examples; set only what you want.
 - **Wallpapers, birthdays or index posts "not happening".** They run only in loop mode. A one-shot run (`--once`, GitHub Actions) never posts them.
 - **`data/` on a disk that gets wiped.** History is lost and images can repeat. Use persistent storage for `DATA_DIR`.
+
+`python danbooru_tg_bot.py --birthday NAME` posts that character's birthday spotlight right now (e.g. `--birthday kaeya`), handy for testing or catching up a missed one.

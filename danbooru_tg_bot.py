@@ -828,9 +828,13 @@ def pretty_name(tag: str) -> str:
 # Picking posts
 # --------------------------------------------------------------------------------------
 
-def fetch_random_posts(cfg: Config, char_tag: str) -> List[dict]:
+def fetch_random_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[dict]:
+    """40 random posts of a tag. `narrow` (e.g. "solo") replaces the rating tag in the query so the
+    server does the filtering (free accounts may only search 2 tags); rating is then checked locally."""
     tags = char_tag
-    if cfg.ratings:
+    if narrow:
+        tags += " " + narrow
+    elif cfg.ratings:
         tags += " rating:" + ",".join(cfg.ratings)   # 2 tags total: fine for free accounts
     rows = dan_get_json(cfg, "posts.json", {
         "tags": tags, "limit": "40", "random": "true", "only": POST_FIELDS,
@@ -1359,12 +1363,13 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict) -> int:
     try:
         claimed: Set[int] = set()
         tags = list(info["tags"])
-        for _ in range(4):                                   # a few random samples until we have enough
+        narrow = "solo" if "solo" in cfg.require else ""     # only solo art: far more usable posts per sample
+        for _ in range(14):                                  # random samples until the album is full
             if len(picked) >= cfg.bday_count or STOP.is_set():
                 break
             tag = random.choice(tags)
             try:
-                posts = fetch_random_posts(cfg, tag)
+                posts = fetch_random_posts(cfg, tag, narrow)
             except Exception as exc:
                 log(f"[WARN] {exc}")
                 time.sleep(2)
@@ -1676,9 +1681,10 @@ def main() -> int:
     mode.add_argument("--check", action="store_true", help="verify Telegram + Danbooru access and exit")
     mode.add_argument("--dry-run", action="store_true", help="pick and download but do not send/record")
     mode.add_argument("--wallpaper", choices=("pc", "mobile"), help="send one wallpaper drop now and exit")
+    mode.add_argument("--birthday", metavar="NAME", help="post that character's birthday spotlight now and exit")
     mode.add_argument("--post-index", action="store_true", help="publish/refresh the character index posts and exit")
     args = ap.parse_args()
-    if not any((args.once, args.loop, args.check, args.dry_run, args.wallpaper, args.post_index)) \
+    if not any((args.once, args.loop, args.check, args.dry_run, args.wallpaper, args.post_index, args.birthday)) \
             and (os.environ.get("RUN_MODE") or "").strip().lower() == "loop":
         args.loop = True                              # hosts that cannot pass --loop: RUN_MODE=loop
 
@@ -1703,6 +1709,15 @@ def main() -> int:
     if args.wallpaper:
         n = run_wallpaper(cfg, hist, apply_gender_overrides(cfg, get_characters(cfg)), args.wallpaper)
         return 0 if n else 1
+    if args.birthday:
+        chars = apply_gender_overrides(cfg, get_characters(cfg))
+        want = args.birthday.strip().lower()
+        label = next((l for l, v in chars.items()
+                      if l.lower() == want or {default_tag(want), _norm_tag(want)} & set(v["tags"])), None)
+        if not label:
+            log(f"[FAIL] no character matches '{args.birthday}'")
+            return 1
+        return 0 if run_birthday(cfg, hist, label, chars[label]) else 1
     if args.post_index:
         update_index(cfg, state, apply_gender_overrides(cfg, get_characters(cfg)))
         return 0
