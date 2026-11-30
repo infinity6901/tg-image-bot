@@ -167,7 +167,7 @@ BUILTIN_ALIASES: Dict[str, List[str]] = {
 # (two sources agreeing; Sandrone from topuplist.com). Bennett's Feb 29 is celebrated on Feb 28 in
 # non-leap years, like the game's birthday mail. Characters whose date I could not confirm are left out.
 BIRTHDAYS: Dict[str, str] = {
-    "wanderer": "01-03", "jahoda": "01-05", "lan yan": "01-06", "thoma": "01-09",
+    "wanderer": "01-03", "alyosha": "02-09", "linnea": "05-23", "jahoda": "01-05", "lan yan": "01-06", "thoma": "01-09",
     "chevreuse": "01-10", "sandrone": "01-13", "columbina": "01-14", "diona": "01-18",
     "citlali": "01-20", "kirara": "01-22", "rosaria": "01-24", "lyney": "02-02",
     "lynette": "02-02", "alhaitham": "02-11", "beidou": "02-14", "varka": "02-17",
@@ -977,7 +977,7 @@ def make_caption(cfg: Config, items: List[Picked], prefix: str = "", headline: s
         text = html.escape(headline) + "\n" + text          # e.g. "🎂 Happy Birthday, Kaeya! 🎉"
     if cfg.artist_credit:
         credit = artist_credit(cfg, items)
-        while credit and _visible_len(text + "\n" + credit) > 1000:    # Telegram caption limit is 1024
+        while credit and _visible_len(text + "\n" + credit) > 980:    # limit is 1024; headroom for the "originals below" note
             credit = credit.rsplit(" · ", 1)[0] if " · " in credit else ""
         if credit:
             text += "\n" + credit
@@ -1201,7 +1201,7 @@ def _wallpaper_preview(cfg: Config, post: dict, orig_url: str, orig_path: Path,
     limit = 10 * 1024 * 1024                                   # Telegram photo size limit
     large = post.get("large_file_url") or ""
     lext = Path(urllib.parse.urlparse(large).path).suffix.lstrip(".").lower()
-    if large and large != orig_url and lext in IMAGE_EXTS:
+    if large and large != orig_url and lext in ("jpg", "jpeg", "png"):      # sendPhoto can reject .webp
         dest = tmp_root / f"{int(post['id'])}_preview.{lext}"
         try:
             download_file(cfg, large, dest, limit)
@@ -1210,7 +1210,8 @@ def _wallpaper_preview(cfg: Config, post: dict, orig_url: str, orig_path: Path,
             log(f"[SKIP] wallpaper post {post['id']}: preview failed ({exc})")
             return None
     w, h = int(post.get("image_width") or 0), int(post.get("image_height") or 0)
-    if orig_path.stat().st_size <= limit and w + h <= 10000:   # a small original is its own preview
+    if orig_path.suffix.lstrip(".").lower() in ("jpg", "jpeg", "png") \
+            and orig_path.stat().st_size <= limit and w + h <= 10000:   # a small original is its own preview
         return orig_path
     log(f"[SKIP] wallpaper post {post['id']}: no usable preview")
     return None
