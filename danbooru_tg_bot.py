@@ -66,6 +66,8 @@ Setup
      WALLPAPER_MIN_PX=1920        # long side must be at least this
      BIRTHDAYS=1                  # 1 = on a character's birthday post a solo spotlight album
      BIRTHDAY_HOUR=8              # time it is posted: 8, 08:15, 8:15 am ...
+     BIRTHDAY_MESSAGE=            # first line of the album caption; {name} and {date} are filled in
+                                  # (default: "🎂 Happy Birthday, {name}! 🎉")
      BIRTHDAY_IMAGES=5            # images in the spotlight album (1-10)
      INDEX_POSTS=0                # 1 = keep Female / Male / Other #hashtag index posts up to date
      INDEX_MESSAGE_IDS=           # ids of existing index posts to edit (survives redeploys, see README)
@@ -343,6 +345,7 @@ class Config:
         self.wp_min_px = env_int("WALLPAPER_MIN_PX", 1920, 0, 20000)
         self.birthdays = (e("BIRTHDAYS") or "1").strip().lower() not in ("0", "false", "no", "off")
         self.bday_minute = parse_clock("BIRTHDAY_HOUR", 8 * 60)
+        self.bday_message = (e("BIRTHDAY_MESSAGE") or "🎂 Happy Birthday, {name}! 🎉").strip()
         self.bday_count = env_int("BIRTHDAY_IMAGES", 5, 1, 10)
         self.index_posts = (e("INDEX_POSTS") or "0").strip().lower() in ("1", "true", "yes", "on")
         self.index_ids = [int(x) for x in re.findall(r"\d+", e("INDEX_MESSAGE_IDS") or "")]
@@ -957,7 +960,7 @@ def artist_credit(cfg: Config, items: List["Picked"]) -> str:
     return ("🎨 " + " · ".join(links)) if links else ""
 
 
-def make_caption(cfg: Config, items: List[Picked], prefix: str = "") -> str:
+def make_caption(cfg: Config, items: List[Picked], prefix: str = "", headline: str = "") -> str:
     """HTML caption: '#Mualani #HuTao #Reze #genshin_impact #chainsaw_man' (+ '🎨 artist links').
     Series tags appear only for series present; `prefix` (e.g. '🎂') goes in front."""
     parts = ([prefix] if prefix else []) + [hashtag(i.char_tag) for i in items]
@@ -970,6 +973,8 @@ def make_caption(cfg: Config, items: List[Picked], prefix: str = "") -> str:
             seen.add(t.lower())
             out.append(html.escape(t))
     text = " ".join(out)
+    if headline:
+        text = html.escape(headline) + "\n" + text          # e.g. "🎂 Happy Birthday, Kaeya! 🎉"
     if cfg.artist_credit:
         credit = artist_credit(cfg, items)
         while credit and _visible_len(text + "\n" + credit) > 1000:    # Telegram caption limit is 1024
@@ -983,7 +988,7 @@ def make_caption(cfg: Config, items: List[Picked], prefix: str = "") -> str:
 # One batch
 # --------------------------------------------------------------------------------------
 
-def send_batch(cfg: Config, hist: History, items: List[Picked], prefix: str = "",
+def send_batch(cfg: Config, hist: History, items: List[Picked], prefix: str = "", headline: str = "",
                as_kind: Optional[str] = None) -> int:
     """Send items to Telegram as ONE album with ONE caption (falls back to one by one)."""
     kind = as_kind or ("photo" if cfg.send_as == "photo" else "document")
@@ -993,7 +998,7 @@ def send_batch(cfg: Config, hist: History, items: List[Picked], prefix: str = ""
         for i, it in enumerate(items):
             entry = {"type": kind, "media": f"attach://f{i}"}
             if i == 0:                                   # Telegram shows a caption under the whole
-                entry["caption"] = make_caption(cfg, items, prefix)   # album only if exactly one item has one
+                entry["caption"] = make_caption(cfg, items, prefix, headline)   # album only if exactly one item has one
                 entry["parse_mode"] = "HTML"
             media.append(entry)
             files.append((f"f{i}", f"{it.pid}.{it.ext}", it.path))
@@ -1006,7 +1011,7 @@ def send_batch(cfg: Config, hist: History, items: List[Picked], prefix: str = ""
     for it in items:
         try:
             tg_call(cfg, "send" + kind.capitalize(), {
-                "chat_id": cfg.chat_id, "caption": make_caption(cfg, [it], prefix), "parse_mode": "HTML",
+                "chat_id": cfg.chat_id, "caption": make_caption(cfg, [it], prefix, headline), "parse_mode": "HTML",
             }, [(kind, f"{it.pid}.{it.ext}", it.path)])
             hist.add(it.pid, it.md5)
             sent += 1
@@ -1386,7 +1391,8 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict) -> int:
         if not picked:
             log(f"[WARN] no images for {label}'s birthday")
             return 0
-        n = send_batch(cfg, hist, picked, prefix="🎂")
+        headline = cfg.bday_message.replace("{name}", label).replace("{date}", time.strftime("%B %d").replace(" 0", " "))
+        n = send_batch(cfg, hist, picked, headline=headline)
         log(f"[DONE] birthday spotlight for {label}: sent {n}/{len(picked)} image(s)")
         return n
     finally:

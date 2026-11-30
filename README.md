@@ -275,6 +275,7 @@ On a character's in-game birthday the bot posts a solo spotlight album, for char
 | `BIRTHDAYS` | on | `0`, `false`, `no`, `off` to turn off | Any other value keeps it on. |
 | `BIRTHDAY_HOUR` | `8` | Same time formats as `WALLPAPER_HOUR` (`8`, `08:15`, `8:15 am`) | Not a time: warning and `08:00`. Posted at that minute (loop) or by the first run at or after it (`--once`). |
 | `BIRTHDAY_IMAGES` | `5` | `1` to `10` | Clamped. |
+| `BIRTHDAY_MESSAGE` | `🎂 Happy Birthday, {name}! 🎉` | First line of the birthday album caption. `{name}` and `{date}` (e.g. `November 30`) are filled in. |
 
 ### Index posts (loop mode, or `--post-index`)
 
