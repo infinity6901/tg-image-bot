@@ -91,8 +91,8 @@ Setup
                                   # from GitHub, replace this file and restart. For hosts without git.
      SELF_UPDATE_HOURS=6          # how often --loop re-checks for a new version (0 = only at start)
      SELF_UPDATE_URL=             # default: the main branch of infinity6901/tg-image-bot (raw file)
-     ADMIN_USER_ID=               # your numeric Telegram user id (or comma list) to enable DM commands:
-                                  # /update (pull latest script & restart now) and /status
+     ADMIN_USER_ID=               # your numeric Telegram user id (or comma list) to enable the interactive
+                                  # admin DM dashboard (/start, /status, /post, /pause, /set, /fav, /logs, /update)
      DANBOORU_LOGIN= / DANBOORU_API_KEY=    # optional, only if Danbooru rate-limits/blocks you
      DATA_DIR=./data              # put this on a persistent volume if your host has one
      PORT=                        # if set, serves a tiny "ok" page (hosts that need an open
@@ -118,7 +118,9 @@ import argparse
 import html
 import json
 import os
+import queue
 import random
+from collections import deque
 import re
 import shutil
 import signal
@@ -233,8 +235,16 @@ IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
 UA = "danbooru-tg-bot/1.0 (+personal hobby bot)"
 STOP = threading.Event()
 WAKE = threading.Event()
-UPDATE_NOW = threading.Event()
-_UPDATE_REPLY_CHAT: List[str] = []
+ADMIN_ACTIONS: "queue.Queue[Tuple[str, dict]]" = queue.Queue()
+LOG_RING: "deque[str]" = deque(maxlen=200)
+SESSION_STATS: Dict[str, object] = {
+    "started_at": time.time(),
+    "sent": 0,
+    "batches": 0,
+    "errors": 0,
+    "next_run": 0.0,
+    "busy": "",
+}
 
 
 # --------------------------------------------------------------------------------------
@@ -245,7 +255,9 @@ def log(msg: str) -> None:
     secret = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     if secret:
         msg = msg.replace(secret, "***")
-    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    LOG_RING.append(line)
+    print(line, flush=True)
 
 
 def load_env_file(path: Path) -> None:
@@ -2006,54 +2018,584 @@ def restart_self() -> None:
         log(f"[WARN] could not restart ({exc}); the new version will be used at the next start")
 
 
-def _admin_command_loop(cfg: Config, hist: History) -> None:
-    """Background long-poller for admin DM commands (/update, /status). Requires ADMIN_USER_ID."""
+# --------------------------------------------------------------------------------------
+# Interactive Admin DM Dashboard & Command Suite (stdlib only, persisted in state.json)
+# --------------------------------------------------------------------------------------
+
+ADMIN_MENU_COMMANDS = [
+    {"command": "start", "description": "Open interactive control dashboard"},
+    {"command": "status", "description": "Show live bot status & controls"},
+    {"command": "post", "description": "Post now: /post [character] [count]"},
+    {"command": "wallpaper", "description": "Send wallpaper: /wallpaper [pc|mobile]"},
+    {"command": "official", "description": "Check HoYoLAB official posts now"},
+    {"command": "index", "description": "Publish/refresh channel #tag index"},
+    {"command": "pause", "description": "Pause scheduled posting"},
+    {"command": "resume", "description": "Resume scheduled posting"},
+    {"command": "set", "description": "Live override: /set <key> <value>"},
+    {"command": "config", "description": "Show active config & live overrides"},
+    {"command": "resetconfig", "description": "Clear live overrides back to .env"},
+    {"command": "fav", "description": "Favorites: /fav [add|del] <name> [w]"},
+    {"command": "logs", "description": "Show recent logs: /logs [count]"},
+    {"command": "refreshchars", "description": "Rebuild character/gender cache"},
+    {"command": "ban", "description": "Block Danbooru post: /ban <post_id>"},
+    {"command": "update", "description": "Pull latest script & restart now"},
+    {"command": "restart", "description": "Restart bot process"},
+    {"command": "help", "description": "Show all admin commands"},
+]
+
+_RATING_WORDS = {
+    "general": "g", "safe": "g", "sfw": "g",
+    "sensitive": "s", "questionable": "q", "explicit": "e",
+}
+
+
+def apply_state_overrides(cfg: Config, state: State) -> None:
+    """Apply persisted live /set overrides and /fav changes from state.json onto cfg."""
+    ov = state.get("overrides")
+    if isinstance(ov, dict):
+        if "interval" in ov:
+            try:
+                cfg.interval = max(1, min(24 * 60, int(ov["interval"])))
+            except (TypeError, ValueError):
+                pass
+        if "count" in ov:
+            try:
+                cfg.count = max(1, min(10, int(ov["count"])))
+                cfg.max_attempts = cfg.count * 10
+            except (TypeError, ValueError):
+                pass
+        if "min_score" in ov:
+            try:
+                cfg.min_score = max(-1000, int(ov["min_score"]))
+            except (TypeError, ValueError):
+                pass
+        if "gender" in ov and str(ov["gender"]).lower() in ("random", "female", "male", "any"):
+            cfg.gender = str(ov["gender"]).lower()
+        if "female_chance" in ov:
+            try:
+                cfg.female_chance = max(0, min(100, int(ov["female_chance"])))
+            except (TypeError, ValueError):
+                pass
+        if "max_streak" in ov:
+            try:
+                cfg.gender_max_streak = max(0, min(100, int(ov["max_streak"])))
+            except (TypeError, ValueError):
+                pass
+        if "rating" in ov:
+            raw_r = str(ov["rating"]).strip().lower()
+            if raw_r in ("any", "all"):
+                cfg.ratings = []
+            else:
+                parsed: List[str] = []
+                for tok in re.split(r"[,\s]+", raw_r):
+                    tok = _RATING_WORDS.get(tok, tok)
+                    if tok in ("g", "s", "q", "e") and tok not in parsed:
+                        parsed.append(tok)
+                if parsed:
+                    cfg.ratings = parsed
+    fav_ov = state.get("favorites_override")
+    if isinstance(fav_ov, dict):
+        cfg.favorites = {str(k).lower(): max(0.0, float(v)) for k, v in fav_ov.items()}
+
+
+def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool, str]:
+    k = key.strip().lower()
+    v = value.strip().lower()
+    ov = dict(state.get("overrides") or {})
+    if k == "interval":
+        if not v.isdigit() or not (1 <= int(v) <= 1440):
+            return False, "interval must be 1..1440 (minutes)"
+        ov["interval"] = int(v)
+    elif k == "count":
+        if not v.isdigit() or not (1 <= int(v) <= 10):
+            return False, "count must be 1..10"
+        ov["count"] = int(v)
+    elif k == "min_score":
+        try:
+            n = int(v)
+        except ValueError:
+            return False, "min_score must be an integer"
+        ov["min_score"] = n
+    elif k == "gender":
+        if v not in ("random", "female", "male", "any"):
+            return False, "gender must be: random, female, male, or any"
+        ov["gender"] = v
+    elif k in ("female_chance", "male_chance"):
+        if not v.isdigit() or not (0 <= int(v) <= 100):
+            return False, f"{k} must be 0..100"
+        ov["female_chance"] = int(v) if k == "female_chance" else (100 - int(v))
+    elif k == "max_streak":
+        if not v.isdigit() or not (0 <= int(v) <= 100):
+            return False, "max_streak must be 0..100 (0 = no cap)"
+        ov["max_streak"] = int(v)
+    elif k == "rating":
+        if v in ("any", "all"):
+            ov["rating"] = "any"
+        else:
+            parsed: List[str] = []
+            for tok in re.split(r"[,\s]+", v):
+                tok = _RATING_WORDS.get(tok, tok)
+                if tok in ("g", "s", "q", "e") and tok not in parsed:
+                    parsed.append(tok)
+            if not parsed:
+                return False, "rating must be g, s, q, e (comma-separated) or any"
+            ov["rating"] = ",".join(parsed)
+    else:
+        return False, "Allowed keys: interval, count, rating, gender, female_chance, male_chance, max_streak, min_score"
+    state.set("overrides", ov)
+    apply_state_overrides(cfg, state)
+    return True, f"Updated <b>{html.escape(k)}</b> → <code>{html.escape(str(ov.get(k, ov.get('female_chance', v))))}</code>"
+
+
+def _char_pool_counts(cfg: Config) -> Tuple[int, int, int]:
+    """Read cached character pool counts without making network calls."""
+    cache = cfg.data_dir / "characters.json"
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        chars = apply_gender_overrides(cfg, data.get("chars") or {})
+        f = sum(1 for v in chars.values() if v.get("gender") == "female")
+        m = sum(1 for v in chars.values() if v.get("gender") == "male")
+        u = len(chars) - f - m
+        return f, m, u
+    except Exception:
+        return 0, 0, 0
+
+
+def _fmt_eta(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    if sec < 60:
+        return f"{sec}s"
+    mins, s = divmod(sec, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs:
+        return f"{hrs}h {mins:02d}m"
+    return f"{mins}m {s:02d}s"
+
+
+def _progress_bar(cfg: Config, paused: bool) -> Tuple[str, str]:
+    busy = str(SESSION_STATS.get("busy") or "")
+    if busy:
+        return "██████████", busy
+    if paused:
+        return "░░░░░░░░░░", "paused"
+    next_run = float(SESSION_STATS.get("next_run") or 0.0)
+    interval_s = max(60, cfg.interval * 60)
+    rem = max(0.0, next_run - time.time())
+    frac = max(0.0, min(1.0, 1.0 - (rem / interval_s))) if next_run > 0 else 0.0
+    filled = int(round(frac * 10))
+    return ("█" * filled + "░" * (10 - filled)), f"next in {_fmt_eta(rem)}"
+
+
+def build_dashboard(cfg: Config, hist: History, state: State, banner: str = "") -> Tuple[str, dict]:
+    """Render the interactive Telegram dashboard card + inline keyboard (SDGaming Bot style)."""
+    paused = bool(state.get("paused", False))
+    status_line = "⏸ <b>PAUSED</b>" if paused else "🟢 <b>Healthy</b>"
+    queue_state = "⏸ <b>PAUSED</b>" if paused else ("⚡ <b>BUSY</b>" if SESSION_STATS.get("busy") else "▶️ <b>RUNNING</b>")
+
+    streak_rec = state.get("gender_streak")
+    streak_txt = ""
+    if isinstance(streak_rec, dict) and streak_rec.get("gender"):
+        g_init = "F" if streak_rec["gender"] == "female" else "M"
+        streak_txt = f" · streak {g_init}×{streak_rec.get('count', 0)}/{cfg.gender_max_streak}"
+
+    g_icon = {"random": "🎲", "female": "👩", "male": "👨", "any": "🌐"}.get(cfg.gender, "🎲")
+    g_extra = f" ({cfg.female_chance}% F{streak_txt})" if cfg.gender == "random" else ""
+    ratings_txt = ",".join(cfg.ratings) if cfg.ratings else "any"
+    wp_txt = f"{cfg.wp_per_day}/day ({cfg.wp_type})" if cfg.wp_per_day else "OFF"
+    hoyo_txt = "ON" if cfg.hoyolab_official else "OFF"
+
+    bar, bar_label = _progress_bar(cfg, paused)
+    f_cnt, m_cnt, u_cnt = _char_pool_counts(cfg)
+    pool_txt = f"{f_cnt}F / {m_cnt}M" + (f" / {u_cnt}?" if u_cnt else "") if (f_cnt or m_cnt) else "not cached"
+
+    lines: List[str] = []
+    if banner:
+        lines.append(banner)
+        lines.append("")
+    lines.extend([
+        f"🤖 <b>Danbooru TG Bot</b> · <code>{html.escape(cfg.chat_id)}</code>",
+        status_line,
+        "",
+        f"Gender: {g_icon} <b>{cfg.gender.upper()}</b>{html.escape(g_extra)} · Loop: {queue_state}",
+        f"Ratings: <b>{html.escape(ratings_txt)}</b> · Batch: <b>{cfg.count}</b> · Score ≥ <b>{cfg.min_score}</b>",
+        "",
+        "⏱ <b>Schedule</b>",
+        f"<code>{bar}</code>  <code>{html.escape(bar_label)}</code>",
+        f"Interval <b>{cfg.interval}m</b> · Wallpaper <b>{wp_txt}</b> · HoYoLAB <b>{hoyo_txt}</b>",
+        "",
+        "📊 <b>This session</b>",
+        f"Sent <b>{SESSION_STATS['sent']}</b> · Batches <b>{SESSION_STATS['batches']}</b> · Errors <b>{SESSION_STATS['errors']}</b>",
+        "",
+        "📚 <b>Lifetime</b>",
+        f"History <b>{len(hist.ids):,}</b> posts · Pool <b>{pool_txt}</b> · Favs <b>{len(cfg.favorites)}</b>",
+        "",
+        f"<i>Updated {time.strftime('%H:%M:%S %Z')}</i>",
+    ])
+
+    def _lbl(mode: str, text: str) -> str:
+        return f"{text} ✓" if cfg.gender == mode else text
+
+    keyboard = {
+        "inline_keyboard": [
+            [
+                {"text": _lbl("random", "🎲 Random"), "callback_data": "g:random"},
+                {"text": _lbl("female", "👩 Female"), "callback_data": "g:female"},
+                {"text": _lbl("male", "👨 Male"), "callback_data": "g:male"},
+            ],
+            [
+                {"text": "▶️ Resume" if paused else "⏸ Pause", "callback_data": "act:toggle_pause"},
+                {"text": "📤 Post Now", "callback_data": "act:post"},
+            ],
+            [
+                {"text": "🖼 Wallpaper", "callback_data": "act:wallpaper"},
+                {"text": "✨ Official", "callback_data": "act:official"},
+            ],
+            [
+                {"text": "⚙️ Config", "callback_data": "view:config"},
+                {"text": "⭐ Favorites", "callback_data": "view:favs"},
+                {"text": "📜 Logs", "callback_data": "view:logs"},
+            ],
+            [
+                {"text": "🔄 Update", "callback_data": "act:update"},
+                {"text": "🧹 Refresh Chars", "callback_data": "act:refreshchars"},
+                {"text": "🔁 Refresh", "callback_data": "view:dash"},
+            ],
+        ]
+    }
+    return "\n".join(lines), keyboard
+
+
+def _build_config_view(cfg: Config, state: State) -> str:
+    ov = state.get("overrides") or {}
+    ov_keys = set(ov.keys()) if isinstance(ov, dict) else set()
+
+    def _mark(k: str) -> str:
+        return " <i>(live)</i>" if k in ov_keys else ""
+
+    ratings_txt = ",".join(cfg.ratings) if cfg.ratings else "any"
+    return "\n".join([
+        "⚙️ <b>Active Configuration</b>",
+        "",
+        f"• <code>interval</code>: <b>{cfg.interval}</b> min{_mark('interval')}",
+        f"• <code>count</code>: <b>{cfg.count}</b> images/batch{_mark('count')}",
+        f"• <code>rating</code>: <b>{html.escape(ratings_txt)}</b>{_mark('rating')}",
+        f"• <code>gender</code>: <b>{cfg.gender}</b>{_mark('gender')}",
+        f"• <code>female_chance</code>: <b>{cfg.female_chance}%</b>{_mark('female_chance')}",
+        f"• <code>max_streak</code>: <b>{cfg.gender_max_streak}</b>{_mark('max_streak')}",
+        f"• <code>min_score</code>: <b>{cfg.min_score}</b>{_mark('min_score')}",
+        f"• <code>self_update</code>: <b>{'ON' if _env_on('SELF_UPDATE') else 'OFF'}</b> ({env_float('SELF_UPDATE_HOURS', 6):g}h)",
+        "",
+        "Change live: <code>/set interval 240</code>",
+        "Revert all: <code>/resetconfig</code>",
+    ])
+
+
+def _build_favs_view(cfg: Config) -> str:
+    if not cfg.favorites:
+        body = "<i>No favorites configured.</i>"
+    else:
+        rows = [f"• <b>{html.escape(k.title())}</b> (weight {w:g})" for k, w in sorted(cfg.favorites.items())]
+        body = "\n".join(rows[:40])
+    return (
+        f"⭐ <b>Favorites</b> (chance {cfg.fav_chance}%, {cfg.fav_min}–{cfg.fav_max}/batch)\n\n"
+        f"{body}\n\n"
+        "Manage: <code>/fav add furina 3</code> · <code>/fav del furina</code>"
+    )
+
+
+def _build_logs_view(n: int = 25) -> str:
+    n = max(1, min(60, n))
+    lines = list(LOG_RING)[-n:]
+    raw = "\n".join(lines) if lines else "(no logs yet)"
+    if len(raw) > 3600:
+        raw = raw[-3600:]
+    return f"📜 <b>Recent Logs</b> (last {len(lines)})\n\n<pre>{html.escape(raw)}</pre>"
+
+
+def _build_help_view() -> str:
+    return "\n".join([
+        "📖 <b>Admin Commands</b>",
+        "",
+        "<b>Dashboard &amp; Info</b>",
+        "• <code>/start</code>, <code>/status</code> — Interactive control panel",
+        "• <code>/logs [n]</code> — Last n console log lines (default 25)",
+        "• <code>/config</code> — Active settings &amp; live overrides",
+        "",
+        "<b>On-Demand Posting</b>",
+        "• <code>/post</code> — Post a normal batch right now",
+        "• <code>/post furina 3</code> — Solo spotlight for a character",
+        "• <code>/wallpaper [pc|mobile]</code> — Trigger wallpaper drop",
+        "• <code>/official</code> — Check HoYoLAB official posts now",
+        "• <code>/index</code> — Publish/refresh channel #tag index",
+        "",
+        "<b>Live Controls (persisted)</b>",
+        "• <code>/pause</code> / <code>/resume</code> — Pause or resume schedule",
+        "• <code>/set &lt;key&gt; &lt;val&gt;</code> — Live override (interval, count, rating, gender, female_chance, max_streak, min_score)",
+        "• <code>/resetconfig</code> — Revert live overrides to .env",
+        "• <code>/fav [add|del] &lt;name&gt; [weight]</code> — Manage favorites",
+        "",
+        "<b>Maintenance</b>",
+        "• <code>/ban &lt;post_id&gt;</code> — Permanently block a Danbooru post",
+        "• <code>/refreshchars</code> — Rebuild character/gender cache",
+        "• <code>/update</code> / <code>/restart</code> — Pull from GitHub or restart",
+    ])
+
+
+def _send_admin_msg(cfg: Config, chat_id: str, text: str, reply_markup: Optional[dict] = None) -> None:
+    fields: Dict[str, str] = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if reply_markup is not None:
+        fields["reply_markup"] = json.dumps(reply_markup)
+    try:
+        tg_call(cfg, "sendMessage", fields)
+    except Exception as exc:
+        log(f"[WARN] admin reply failed: {exc}")
+
+
+def _edit_admin_msg(cfg: Config, chat_id: str, msg_id: int, text: str, reply_markup: Optional[dict] = None) -> None:
+    fields: Dict[str, str] = {
+        "chat_id": chat_id, "message_id": str(msg_id), "text": text, "parse_mode": "HTML",
+    }
+    if reply_markup is not None:
+        fields["reply_markup"] = json.dumps(reply_markup)
+    try:
+        tg_call(cfg, "editMessageText", fields)
+    except TelegramError as exc:
+        if "not modified" not in exc.desc.lower():
+            log(f"[WARN] admin edit failed: {exc.desc}")
+    except Exception as exc:
+        log(f"[WARN] admin edit failed: {exc}")
+
+
+def _notify_admins_started(cfg: Config, hist: History, state: State) -> None:
+    paused_tag = " · PAUSED" if state.get("paused") else ""
+    text = (
+        f"🟢 <b>Danbooru Bot started</b>{paused_tag}\n"
+        f"Channel: <code>{html.escape(cfg.chat_id)}</code> · Interval: <b>{cfg.interval}m</b> · "
+        f"History: <b>{len(hist.ids):,}</b>"
+    )
+    for uid in sorted(cfg.admin_ids):
+        _send_admin_msg(cfg, str(uid), text)
+
+
+def _register_admin_menu(cfg: Config) -> None:
+    """Register / command autocomplete menu scoped strictly to each admin's private DM."""
+    cmds_json = json.dumps(ADMIN_MENU_COMMANDS)
+    for uid in sorted(cfg.admin_ids):
+        try:
+            tg_call(cfg, "setMyCommands", {
+                "commands": cmds_json,
+                "scope": json.dumps({"type": "chat", "chat_id": uid}),
+            })
+        except Exception:
+            pass
+
+
+def _queue_action(action: str, chat_id: str, extra: Optional[dict] = None) -> None:
+    payload = {"chat_id": chat_id}
+    if extra:
+        payload.update(extra)
+    ADMIN_ACTIONS.put((action, payload))
+    WAKE.set()
+
+
+def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
+    """Background long-poller for admin DM commands and inline dashboard buttons."""
     offset = 0
-    # Clear any leftover webhook (prevents HTTP 409) and drop old pending updates from before boot
     try:
         tg_call(cfg, "deleteWebhook", {"drop_pending_updates": "true"})
     except Exception as exc:
         log(f"[WARN] deleteWebhook failed: {exc}")
-    log(f"[INFO] admin DM commands enabled (/update, /status) for {len(cfg.admin_ids)} admin(s)")
+    _register_admin_menu(cfg)
+    _notify_admins_started(cfg, hist, state)
+    log(f"[INFO] admin DM dashboard enabled for {len(cfg.admin_ids)} admin(s)")
+
+    back_kb = {"inline_keyboard": [[{"text": "⬅️ Back to Dashboard", "callback_data": "view:dash"}]]}
+
     while not STOP.is_set():
         try:
             updates = tg_call(
                 cfg,
                 "getUpdates",
-                {"offset": str(offset), "timeout": "25", "allowed_updates": '["message"]'},
+                {
+                    "offset": str(offset),
+                    "timeout": "25",
+                    "allowed_updates": '["message","callback_query"]',
+                },
             )
             if not isinstance(updates, list):
                 continue
             for upd in updates:
                 offset = max(offset, int(upd.get("update_id") or 0) + 1)
+
+                # --- Inline button clicks ---
+                cb = upd.get("callback_query")
+                if isinstance(cb, dict):
+                    sender = (cb.get("from") or {}).get("id")
+                    cb_id = str(cb.get("id") or "")
+                    data = str(cb.get("data") or "")
+                    msg = cb.get("message") or {}
+                    chat_id = str((msg.get("chat") or {}).get("id") or "")
+                    msg_id = int(msg.get("message_id") or 0)
+                    if not sender or int(sender) not in cfg.admin_ids:
+                        continue
+                    toast = ""
+                    if data.startswith("g:"):
+                        mode = data.split(":", 1)[1]
+                        ok, _ = _set_override(cfg, state, "gender", mode)
+                        toast = f"Gender → {mode.upper()}" if ok else "Invalid gender"
+                        txt, kb = build_dashboard(cfg, hist, state)
+                        if msg_id:
+                            _edit_admin_msg(cfg, chat_id, msg_id, txt, kb)
+                    elif data == "act:toggle_pause":
+                        new_p = not bool(state.get("paused", False))
+                        state.set("paused", new_p)
+                        toast = "⏸ Paused" if new_p else "▶️ Resumed"
+                        txt, kb = build_dashboard(cfg, hist, state)
+                        if msg_id:
+                            _edit_admin_msg(cfg, chat_id, msg_id, txt, kb)
+                    elif data == "view:dash":
+                        toast = "Refreshed"
+                        txt, kb = build_dashboard(cfg, hist, state)
+                        if msg_id:
+                            _edit_admin_msg(cfg, chat_id, msg_id, txt, kb)
+                    elif data == "view:config":
+                        if msg_id:
+                            _edit_admin_msg(cfg, chat_id, msg_id, _build_config_view(cfg, state), back_kb)
+                    elif data == "view:favs":
+                        if msg_id:
+                            _edit_admin_msg(cfg, chat_id, msg_id, _build_favs_view(cfg), back_kb)
+                    elif data == "view:logs":
+                        if msg_id:
+                            _edit_admin_msg(cfg, chat_id, msg_id, _build_logs_view(25), back_kb)
+                    elif data == "act:post":
+                        toast = "📤 Queued batch now"
+                        _queue_action("post", chat_id)
+                    elif data == "act:wallpaper":
+                        toast = f"🖼 Queued {cfg.wp_type} wallpaper"
+                        _queue_action("wallpaper", chat_id, {"kind": cfg.wp_type})
+                    elif data == "act:official":
+                        toast = "✨ Checking HoYoLAB..."
+                        _queue_action("official", chat_id)
+                    elif data == "act:update":
+                        toast = "🔄 Checking GitHub for updates..."
+                        _queue_action("update", chat_id)
+                    elif data == "act:refreshchars":
+                        toast = "🧹 Rebuilding character cache..."
+                        _queue_action("refreshchars", chat_id)
+                    try:
+                        tg_call(cfg, "answerCallbackQuery", {"callback_query_id": cb_id, "text": toast})
+                    except Exception:
+                        pass
+                    continue
+
+                # --- Slash commands ---
                 msg = upd.get("message") or {}
                 sender = (msg.get("from") or {}).get("id")
                 chat_id = str((msg.get("chat") or {}).get("id") or "")
                 text = str(msg.get("text") or "").strip()
                 if not sender or int(sender) not in cfg.admin_ids or not text.startswith("/"):
                     continue
-                cmd = text.split()[0].split("@")[0].lower()
-                if cmd == "/update":
-                    try:
-                        tg_call(cfg, "sendMessage", {"chat_id": chat_id, "text": "🔄 Checking GitHub for updates..."})
-                    except Exception:
-                        pass
-                    _UPDATE_REPLY_CHAT.clear()
-                    _UPDATE_REPLY_CHAT.append(chat_id)
-                    UPDATE_NOW.set()
+                parts = text.split()
+                cmd = parts[0].split("@")[0].lower()
+                args = parts[1:]
+
+                if cmd in ("/start", "/status"):
+                    banner = "🎨 <b>Danbooru Bot is online!</b>" if cmd == "/start" else ""
+                    txt, kb = build_dashboard(cfg, hist, state, banner=banner)
+                    _send_admin_msg(cfg, chat_id, txt, kb)
+                elif cmd == "/help":
+                    _send_admin_msg(cfg, chat_id, _build_help_view())
+                elif cmd == "/logs":
+                    n = int(args[0]) if args and args[0].isdigit() else 25
+                    _send_admin_msg(cfg, chat_id, _build_logs_view(n))
+                elif cmd == "/config":
+                    _send_admin_msg(cfg, chat_id, _build_config_view(cfg, state))
+                elif cmd == "/resetconfig":
+                    state.set("overrides", {})
+                    state.set("favorites_override", None)
+                    _send_admin_msg(cfg, chat_id, "♻️ Live overrides cleared. Restarting to reload .env defaults...")
+                    _queue_action("restart", chat_id)
+                elif cmd == "/pause":
+                    state.set("paused", True)
+                    _send_admin_msg(cfg, chat_id, "⏸ Scheduled posting <b>paused</b>. Send /resume to continue.")
+                elif cmd == "/resume":
+                    state.set("paused", False)
                     WAKE.set()
-                elif cmd == "/status":
-                    reply = (
-                        f"🤖 Bot running\n"
-                        f"Status: {_Health.status_text}\n"
-                        f"History: {len(hist.ids):,} posts\n"
-                        f"Timezone: {time.strftime('%Z (UTC%z)')}\n"
-                        f"Interval: {cfg.interval} min | Self-update: {'on' if _env_on('SELF_UPDATE') else 'off'}"
-                    )
-                    try:
-                        tg_call(cfg, "sendMessage", {"chat_id": chat_id, "text": reply})
-                    except Exception:
-                        pass
+                    _send_admin_msg(cfg, chat_id, "▶️ Scheduled posting <b>resumed</b>.")
+                elif cmd == "/set":
+                    if len(args) < 2:
+                        _send_admin_msg(cfg, chat_id, "Usage: <code>/set &lt;key&gt; &lt;value&gt;</code>\nKeys: interval, count, rating, gender, female_chance, max_streak, min_score")
+                    else:
+                        ok, reply = _set_override(cfg, state, args[0], " ".join(args[1:]))
+                        _send_admin_msg(cfg, chat_id, ("✅ " if ok else "❌ ") + reply)
+                elif cmd == "/fav":
+                    if not args:
+                        _send_admin_msg(cfg, chat_id, _build_favs_view(cfg))
+                    elif args[0].lower() == "add" and len(args) >= 2:
+                        weight = 1.0
+                        name_tokens = args[1:]
+                        if len(name_tokens) >= 2:
+                            try:
+                                weight = float(name_tokens[-1])
+                                name_tokens = name_tokens[:-1]
+                            except ValueError:
+                                pass
+                        cname = " ".join(name_tokens).strip().lower()
+                        favs = dict(cfg.favorites)
+                        favs[cname] = max(0.1, weight)
+                        state.set("favorites_override", favs)
+                        apply_state_overrides(cfg, state)
+                        _send_admin_msg(cfg, chat_id, f"⭐ Added favorite <b>{html.escape(cname.title())}</b> (weight {favs[cname]:g}).")
+                    elif args[0].lower() in ("del", "rm", "remove") and len(args) >= 2:
+                        cname = " ".join(args[1:]).strip().lower()
+                        favs = dict(cfg.favorites)
+                        if cname in favs:
+                            del favs[cname]
+                            state.set("favorites_override", favs)
+                            apply_state_overrides(cfg, state)
+                            _send_admin_msg(cfg, chat_id, f"🗑 Removed favorite <b>{html.escape(cname.title())}</b>.")
+                        else:
+                            _send_admin_msg(cfg, chat_id, f"Favorite <code>{html.escape(cname)}</code> not found.")
+                    else:
+                        _send_admin_msg(cfg, chat_id, "Usage: <code>/fav</code> · <code>/fav add furina 3</code> · <code>/fav del furina</code>")
+                elif cmd == "/ban":
+                    if not args or not args[0].isdigit():
+                        _send_admin_msg(cfg, chat_id, "Usage: <code>/ban &lt;danbooru_post_id&gt;</code>")
+                    else:
+                        pid = int(args[0])
+                        hist.add(pid, "")
+                        _send_admin_msg(cfg, chat_id, f"🚫 Post <code>{pid}</code> added to history blocklist.")
+                elif cmd == "/post":
+                    char_arg = ""
+                    cnt_arg = 0
+                    if args:
+                        if args[-1].isdigit() and len(args) >= 2:
+                            cnt_arg = max(1, min(10, int(args[-1])))
+                            char_arg = " ".join(args[:-1])
+                        elif not args[0].isdigit():
+                            char_arg = " ".join(args)
+                    label_txt = f"spotlight for <b>{html.escape(char_arg)}</b>" if char_arg else "normal batch"
+                    _send_admin_msg(cfg, chat_id, f"📤 Queued {label_txt}...")
+                    _queue_action("post", chat_id, {"char": char_arg, "count": cnt_arg})
+                elif cmd == "/wallpaper":
+                    kind = args[0].lower() if args and args[0].lower() in ("pc", "mobile") else cfg.wp_type
+                    _send_admin_msg(cfg, chat_id, f"🖼 Queued <b>{kind}</b> wallpaper drop...")
+                    _queue_action("wallpaper", chat_id, {"kind": kind})
+                elif cmd == "/official":
+                    _send_admin_msg(cfg, chat_id, "✨ Checking HoYoLAB official feed...")
+                    _queue_action("official", chat_id)
+                elif cmd == "/index":
+                    _send_admin_msg(cfg, chat_id, "📑 Refreshing channel #tag index...")
+                    _queue_action("index", chat_id)
+                elif cmd == "/refreshchars":
+                    _send_admin_msg(cfg, chat_id, "🧹 Clearing characters.json and rebuilding cache...")
+                    _queue_action("refreshchars", chat_id)
+                elif cmd == "/update":
+                    _send_admin_msg(cfg, chat_id, "🔄 Checking GitHub for updates...")
+                    _queue_action("update", chat_id)
+                elif cmd == "/restart":
+                    _send_admin_msg(cfg, chat_id, "🔁 Restarting bot process...")
+                    _queue_action("restart", chat_id)
         except TelegramError as exc:
             if not STOP.is_set():
                 log(f"[WARN] admin command poll error: {exc}")
@@ -2069,24 +2611,115 @@ def _admin_command_loop(cfg: Config, hist: History) -> None:
                 STOP.wait(10)
 
 
-def _handle_self_update(cfg: Config, last_check: float, force: bool = False) -> float:
+def _run_spotlight(cfg: Config, hist: History, char_query: str, count: int = 0) -> Tuple[bool, str]:
+    """Post a solo spotlight album for a requested character name or tag."""
+    chars = apply_gender_overrides(cfg, get_characters(cfg))
+    want = char_query.strip().lower()
+    label = next((l for l, v in chars.items()
+                  if l.lower() == want or {default_tag(want), _norm_tag(want)} & set(v["tags"])), None)
+    if label:
+        info = chars[label]
+    else:
+        label = pretty_name(want)
+        info = {"tags": [default_tag(want)], "gender": "unknown"}
+
+    orig_bday_count = cfg.bday_count
+    orig_bday_msg = cfg.bday_message
+    try:
+        cfg.bday_count = count or cfg.count
+        cfg.bday_message = f"✨ {label} Spotlight"
+        n = run_birthday(cfg, hist, label, info)
+        if n:
+            SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
+            SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
+            return True, f"✅ Sent <b>{n}</b> image(s) for <b>{html.escape(label)}</b>."
+        return False, f"⚠️ No new matching images found for <b>{html.escape(label)}</b>."
+    finally:
+        cfg.bday_count = orig_bday_count
+        cfg.bday_message = orig_bday_msg
+
+
+def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_check: float) -> float:
+    """Execute queued admin actions safely on the main thread between batches."""
+    while not STOP.is_set():
+        try:
+            action, payload = ADMIN_ACTIONS.get_nowait()
+        except queue.Empty:
+            break
+        chat_id = str(payload.get("chat_id") or "")
+        try:
+            if action == "post":
+                char_q = str(payload.get("char") or "").strip()
+                cnt = int(payload.get("count") or 0)
+                SESSION_STATS["busy"] = f"posting {char_q or 'batch'}..."
+                if char_q:
+                    _, msg = _run_spotlight(cfg, hist, char_q, cnt)
+                    if chat_id:
+                        _send_admin_msg(cfg, chat_id, msg)
+                else:
+                    n = run_once(cfg, hist, state=state)
+                    if n:
+                        SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
+                        SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
+                    if chat_id:
+                        _send_admin_msg(cfg, chat_id, f"✅ Posted <b>{n}</b> image(s)." if n else "⚠️ Nothing new to post.")
+            elif action == "wallpaper":
+                kind = str(payload.get("kind") or cfg.wp_type)
+                SESSION_STATS["busy"] = f"{kind} wallpaper..."
+                chars = apply_gender_overrides(cfg, get_characters(cfg))
+                n = run_wallpaper(cfg, hist, chars, kind)
+                if n:
+                    SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
+                if chat_id:
+                    _send_admin_msg(cfg, chat_id, f"🖼 Sent <b>{n}</b> {kind} wallpaper(s)." if n else f"⚠️ No {kind} wallpaper found.")
+            elif action == "official":
+                SESSION_STATS["busy"] = "checking HoYoLAB..."
+                n = run_hoyolab_official(cfg, state)
+                if chat_id:
+                    _send_admin_msg(cfg, chat_id, f"✨ Posted <b>{n}</b> official HoYoLAB item(s)." if n else "✨ HoYoLAB checked — no new birthday/calendar/special posts.")
+            elif action == "index":
+                SESSION_STATS["busy"] = "updating index..."
+                chars = apply_gender_overrides(cfg, get_characters(cfg))
+                update_index(cfg, state, chars)
+                if chat_id:
+                    _send_admin_msg(cfg, chat_id, "📑 Channel #tag index is up to date.")
+            elif action == "refreshchars":
+                SESSION_STATS["busy"] = "rebuilding chars..."
+                (cfg.data_dir / "characters.json").unlink(missing_ok=True)
+                chars = apply_gender_overrides(cfg, get_characters(cfg))
+                f_c = sum(1 for v in chars.values() if v.get("gender") == "female")
+                m_c = sum(1 for v in chars.values() if v.get("gender") == "male")
+                if chat_id:
+                    _send_admin_msg(cfg, chat_id, f"🧹 Character cache rebuilt: <b>{len(chars)}</b> total (<b>{f_c}F / {m_c}M</b>).")
+            elif action == "update":
+                SESSION_STATS["busy"] = "updating..."
+                last_update_check = _handle_self_update(cfg, last_update_check, force=True, reply_chat=chat_id)
+            elif action == "restart":
+                restart_self()
+        except Exception as exc:
+            SESSION_STATS["errors"] = int(SESSION_STATS["errors"]) + 1
+            log(f"[ERROR] admin action '{action}' failed: {exc}")
+            if chat_id:
+                _send_admin_msg(cfg, chat_id, f"❌ Action <code>{html.escape(action)}</code> failed: <code>{html.escape(str(exc)[:300])}</code>")
+        finally:
+            SESSION_STATS["busy"] = ""
+    return last_update_check
+
+
+def _handle_self_update(cfg: Config, last_check: float, force: bool = False, reply_chat: str = "") -> float:
     """Run self_update() when forced (/update) or when SELF_UPDATE_HOURS has elapsed."""
     hours = env_float("SELF_UPDATE_HOURS", 6)
     due = force or (_env_on("SELF_UPDATE") and hours > 0 and time.time() - last_check >= hours * 3600)
     if not due:
         return last_check
-    reply_chat = _UPDATE_REPLY_CHAT.pop(0) if _UPDATE_REPLY_CHAT else ""
     result = self_update()
     if reply_chat:
         msg = {
             "updated": "✅ Updated! Restarting now...",
-            "current": "Already on the latest version.",
-            "failed": "❌ Update check failed (see console logs).",
+            "current": "✅ Already on the latest version.",
+            "failed": "❌ Update check failed (see /logs).",
         }.get(result, result)
-        try:
-            tg_call(cfg, "sendMessage", {"chat_id": reply_chat, "text": msg})
-        except Exception:
-            pass
+        _send_admin_msg(cfg, reply_chat, msg)
     if result == "updated":
         restart_self()
     return time.time()
@@ -2101,42 +2734,54 @@ def start_health_server(port: int) -> None:
 def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
     if cfg.port:
         start_health_server(cfg.port)
-    if cfg.admin_ids:
-        threading.Thread(target=_admin_command_loop, args=(cfg, hist), daemon=True).start()
-    interval = cfg.interval * 60
+    if state is not None:
+        apply_state_overrides(cfg, state)
+    if cfg.admin_ids and state is not None:
+        threading.Thread(target=_admin_command_loop, args=(cfg, hist, state), daemon=True).start()
     next_run = time.time()
+    SESSION_STATS["next_run"] = next_run
     log(f"[INFO] loop started: {cfg.count} image(s) every {cfg.interval} min")
     last_update_check = time.time()
     while not STOP.is_set():
-        try:
-            n = run_once(cfg, hist, state=state)
-            _Health.status_text = f"last run {time.strftime('%Y-%m-%d %H:%M:%S')}: {n} sent"
-        except Exception as exc:                       # never let the loop die
-            log(f"[ERROR] batch failed: {exc}")
+        paused = bool(state.get("paused", False)) if state is not None else False
+        if not paused:
+            SESSION_STATS["busy"] = "posting batch..."
+            try:
+                n = run_once(cfg, hist, state=state)
+                if n:
+                    SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
+                    SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
+                _Health.status_text = f"last run {time.strftime('%Y-%m-%d %H:%M:%S')}: {n} sent"
+            except Exception as exc:                       # never let the loop die
+                SESSION_STATS["errors"] = int(SESSION_STATS["errors"]) + 1
+                log(f"[ERROR] batch failed: {exc}")
+            finally:
+                SESSION_STATS["busy"] = ""
+            if state is not None and not STOP.is_set():
+                run_extras(cfg, hist, state)
         if state is not None and not STOP.is_set():
-            run_extras(cfg, hist, state)
+            last_update_check = _drain_admin_actions(cfg, hist, state, last_update_check)
         if not STOP.is_set():
-            forced = UPDATE_NOW.is_set()
-            UPDATE_NOW.clear()
-            last_update_check = _handle_self_update(cfg, last_update_check, force=forced)
+            last_update_check = _handle_self_update(cfg, last_update_check, force=False)
+        interval = cfg.interval * 60                   # re-read each cycle so /set interval applies live
         next_run += interval
         now = time.time()
         if next_run <= now:                            # fell behind (e.g. host slept): don't burst
             next_run = now + interval
+        SESSION_STATS["next_run"] = next_run
         while not STOP.is_set():                       # sleep in 1-minute steps so scheduled posts
-            remaining = next_run - time.time()         # (wallpapers, birthdays) & self-updates fire on time
+            remaining = next_run - time.time()         # (wallpapers, birthdays) & admin actions fire on time
             if remaining <= 0:
                 break
             WAKE.clear()
-            WAKE.wait(min(remaining, 60.5 - time.time() % 60))     # wake on clock minute or /update
+            WAKE.wait(min(remaining, 60.5 - time.time() % 60))     # wake on clock minute or admin action
             if STOP.is_set():
                 break
-            if UPDATE_NOW.is_set():
-                UPDATE_NOW.clear()
-                last_update_check = _handle_self_update(cfg, last_update_check, force=True)
-            else:
-                last_update_check = _handle_self_update(cfg, last_update_check, force=False)
-            if state is not None and not STOP.is_set() and time.time() < next_run - 1:
+            if state is not None:
+                last_update_check = _drain_admin_actions(cfg, hist, state, last_update_check)
+            last_update_check = _handle_self_update(cfg, last_update_check, force=False)
+            paused = bool(state.get("paused", False)) if state is not None else False
+            if state is not None and not paused and not STOP.is_set() and time.time() < next_run - 1:
                 run_extras(cfg, hist, state, tick=True)
 
 
