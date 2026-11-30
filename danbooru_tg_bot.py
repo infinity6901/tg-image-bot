@@ -244,6 +244,7 @@ SESSION_STATS: Dict[str, object] = {
     "errors": 0,
     "next_run": 0.0,
     "busy": "",
+    "chat_name": "",
 }
 
 
@@ -366,7 +367,8 @@ class Config:
         self.hashtags = "" if tags.lower() == "none" else tags
         self.min_aspect = env_float("MIN_ASPECT", 0.6)
         self.max_aspect = env_float("MAX_ASPECT", 1.2)
-        self.alias_text = e("CHARACTER_TAGS") or ""
+        self.base_alias_text = e("CHARACTER_TAGS") or ""
+        self.alias_text = self.base_alias_text
         self.only_chars = [c.strip() for c in (e("CHARACTERS") or "").split(",") if c.strip()]
         self.score_power = env_float("SCORE_WEIGHT", 1.0)
         self.artist_credit = (e("ARTIST_CREDIT") or "1").strip().lower() not in ("0", "false", "no", "off")
@@ -2035,6 +2037,7 @@ ADMIN_MENU_COMMANDS = [
     {"command": "config", "description": "Show active config & live overrides"},
     {"command": "resetconfig", "description": "Clear live overrides back to .env"},
     {"command": "fav", "description": "Favorites: /fav [add|del] <name> [w]"},
+    {"command": "char", "description": "Custom chars: /char [add|del|find] ..."},
     {"command": "logs", "description": "Show recent logs: /logs [count]"},
     {"command": "refreshchars", "description": "Rebuild character/gender cache"},
     {"command": "ban", "description": "Block Danbooru post: /ban <post_id>"},
@@ -2096,6 +2099,17 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
     fav_ov = state.get("favorites_override")
     if isinstance(fav_ov, dict):
         cfg.favorites = {str(k).lower(): max(0.0, float(v)) for k, v in fav_ov.items()}
+    custom_chars = state.get("custom_chars")
+    if isinstance(custom_chars, dict) and custom_chars:
+        extra_lines = [
+            f"{name}={'|'.join(tags)}"
+            for name, tags in custom_chars.items()
+            if isinstance(tags, list) and tags
+        ]
+        parts = [p for p in (cfg.base_alias_text.strip(), "; ".join(extra_lines)) if p]
+        cfg.alias_text = "; ".join(parts)
+    else:
+        cfg.alias_text = cfg.base_alias_text
 
 
 def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool, str]:
@@ -2186,6 +2200,23 @@ def _progress_bar(cfg: Config, paused: bool) -> Tuple[str, str]:
     return ("█" * filled + "░" * (10 - filled)), f"next in {_fmt_eta(rem)}"
 
 
+def _resolve_chat_name(cfg: Config) -> str:
+    """Resolve the channel/chat title once via getChat so numeric -100... IDs aren't shown."""
+    cached = str(SESSION_STATS.get("chat_name") or "")
+    if cached:
+        return cached
+    try:
+        chat = tg_call(cfg, "getChat", {"chat_id": cfg.chat_id})
+        if isinstance(chat, dict):
+            name = chat.get("title") or (f"@{chat['username']}" if chat.get("username") else "") or chat.get("first_name") or ""
+            if name:
+                SESSION_STATS["chat_name"] = str(name)
+                return str(name)
+    except Exception:
+        pass
+    return cfg.chat_id
+
+
 def build_dashboard(cfg: Config, hist: History, state: State, banner: str = "") -> Tuple[str, dict]:
     """Render the interactive Telegram dashboard card + inline keyboard (SDGaming Bot style)."""
     paused = bool(state.get("paused", False))
@@ -2196,7 +2227,8 @@ def build_dashboard(cfg: Config, hist: History, state: State, banner: str = "") 
     streak_txt = ""
     if isinstance(streak_rec, dict) and streak_rec.get("gender"):
         g_init = "F" if streak_rec["gender"] == "female" else "M"
-        streak_txt = f" · streak {g_init}×{streak_rec.get('count', 0)}/{cfg.gender_max_streak}"
+        cap_txt = f"/{cfg.gender_max_streak}" if cfg.gender_max_streak > 0 else ""
+        streak_txt = f" · streak {g_init}×{streak_rec.get('count', 0)}{cap_txt}"
 
     g_icon = {"random": "🎲", "female": "👩", "male": "👨", "any": "🌐"}.get(cfg.gender, "🎲")
     g_extra = f" ({cfg.female_chance}% F{streak_txt})" if cfg.gender == "random" else ""
@@ -2213,7 +2245,7 @@ def build_dashboard(cfg: Config, hist: History, state: State, banner: str = "") 
         lines.append(banner)
         lines.append("")
     lines.extend([
-        f"🤖 <b>Danbooru TG Bot</b> · <code>{html.escape(cfg.chat_id)}</code>",
+        f"🤖 <b>Danbooru TG Bot</b> · <b>{html.escape(_resolve_chat_name(cfg))}</b>",
         status_line,
         "",
         f"Gender: {g_icon} <b>{cfg.gender.upper()}</b>{html.escape(g_extra)} · Loop: {queue_state}",
@@ -2257,7 +2289,7 @@ def build_dashboard(cfg: Config, hist: History, state: State, banner: str = "") 
             ],
             [
                 {"text": "🔄 Update", "callback_data": "act:update"},
-                {"text": "🧹 Refresh Chars", "callback_data": "act:refreshchars"},
+                {"text": "🧹 Chars", "callback_data": "act:refreshchars"},
                 {"text": "🔁 Refresh", "callback_data": "view:dash"},
             ],
         ]
@@ -2303,6 +2335,78 @@ def _build_favs_view(cfg: Config) -> str:
     )
 
 
+def _build_chars_view(state: State) -> str:
+    custom = state.get("custom_chars")
+    if not isinstance(custom, dict) or not custom:
+        body = "<i>No custom characters added via bot yet.</i>"
+    else:
+        rows = [
+            f"• <b>{html.escape(k.title())}</b> → <code>{html.escape('|'.join(v))}</code>"
+            for k, v in sorted(custom.items())
+            if isinstance(v, list) and v
+        ]
+        body = "\n".join(rows[:40])
+    return (
+        f"🧩 <b>Custom Characters</b>\n\n{body}\n\n"
+        "Find tag: <code>/char find hinata</code>\n"
+        "Add: <code>/char add reze reze_(chainsaw_man)</code>\n"
+        "Remove: <code>/char del reze</code>"
+    )
+
+
+def _search_danbooru_char_tags(cfg: Config, query: str, limit: int = 10) -> List[Tuple[str, int]]:
+    cleaned = _norm_tag(query)
+    if not cleaned:
+        return []
+    rows = dan_get_json(cfg, "tags.json", {
+        "search[name_matches]": f"*{cleaned}*",
+        "search[category]": "4",
+        "search[order]": "count",
+        "limit": str(limit),
+        "only": "name,post_count",
+    })
+    return [
+        (str(r["name"]), int(r.get("post_count") or 0))
+        for r in (rows if isinstance(rows, list) else [])
+        if isinstance(r, dict) and r.get("name") and int(r.get("post_count") or 0) > 0
+    ]
+
+
+def _update_char_cache_incremental(cfg: Config, label: str, tags: List[str], remove: bool = False) -> Optional[str]:
+    """Patch data/characters.json in place for a single character so we don't re-scan all 130+ chars."""
+    cache = cfg.data_dir / "characters.json"
+    try:
+        c = json.loads(cache.read_text(encoding="utf-8"))
+        chars = dict(c.get("chars") or {})
+    except Exception:
+        return None
+    if remove:
+        target = next((k for k in chars if k.lower() == label.lower()), None)
+        if target:
+            del chars[target]
+        gender = "removed"
+    else:
+        top = tags[0]
+        gender = "unknown"
+        try:
+            girls = _count_posts(cfg, f"{top} 1girl")
+            boys = _count_posts(cfg, f"{top} 1boy")
+            if girls or boys:
+                gender = "male" if boys > girls else "female"
+        except Exception:
+            pass
+        chars[label] = {"tags": tags, "gender": gender}
+    key = {"v": 3, "min_posts": cfg.min_posts, "groups": build_groups(cfg)}
+    try:
+        cache.write_text(json.dumps({
+            "ts": c.get("ts", time.time()), "key": key, "chars": chars,
+            "ttl": c.get("ttl", 7 * 86400),
+        }), encoding="utf-8")
+    except OSError:
+        pass
+    return gender
+
+
 def _build_logs_view(n: int = 25) -> str:
     n = max(1, min(60, n))
     lines = list(LOG_RING)[-n:]
@@ -2333,6 +2437,7 @@ def _build_help_view() -> str:
         "• <code>/set &lt;key&gt; &lt;val&gt;</code> — Live override (interval, count, rating, gender, female_chance, max_streak, min_score)",
         "• <code>/resetconfig</code> — Revert live overrides to .env",
         "• <code>/fav [add|del] &lt;name&gt; [weight]</code> — Manage favorites",
+        "• <code>/char [add|del|find] ...</code> — Add, remove, or search custom characters",
         "",
         "<b>Maintenance</b>",
         "• <code>/ban &lt;post_id&gt;</code> — Permanently block a Danbooru post",
@@ -2370,7 +2475,7 @@ def _notify_admins_started(cfg: Config, hist: History, state: State) -> None:
     paused_tag = " · PAUSED" if state.get("paused") else ""
     text = (
         f"🟢 <b>Danbooru Bot started</b>{paused_tag}\n"
-        f"Channel: <code>{html.escape(cfg.chat_id)}</code> · Interval: <b>{cfg.interval}m</b> · "
+        f"Channel: <b>{html.escape(_resolve_chat_name(cfg))}</b> · Interval: <b>{cfg.interval}m</b> · "
         f"History: <b>{len(hist.ids):,}</b>"
     )
     for uid in sorted(cfg.admin_ids):
@@ -2558,6 +2663,91 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                             _send_admin_msg(cfg, chat_id, f"Favorite <code>{html.escape(cname)}</code> not found.")
                     else:
                         _send_admin_msg(cfg, chat_id, "Usage: <code>/fav</code> · <code>/fav add furina 3</code> · <code>/fav del furina</code>")
+                elif cmd == "/char":
+                    if not args:
+                        _send_admin_msg(cfg, chat_id, _build_chars_view(state))
+                    elif args[0].lower() == "find" and len(args) >= 2:
+                        q = " ".join(args[1:]).strip()
+                        try:
+                            hits = _search_danbooru_char_tags(cfg, q, limit=10)
+                            if not hits:
+                                _send_admin_msg(cfg, chat_id, f"No Danbooru character tags matched <code>{html.escape(q)}</code>.")
+                            else:
+                                rows = [f"• <code>{html.escape(t)}</code> ({cnt:,} posts)" for t, cnt in hits]
+                                first_t = hits[0][0]
+                                hint_name = pretty_name(first_t).lower()
+                                _send_admin_msg(
+                                    cfg, chat_id,
+                                    f"🔍 <b>Danbooru tags for '{html.escape(q)}'</b>\n\n"
+                                    + "\n".join(rows)
+                                    + f"\n\nAdd with: <code>/char add {html.escape(hint_name)}={html.escape(first_t)}</code>"
+                                )
+                        except Exception as exc:
+                            _send_admin_msg(cfg, chat_id, f"❌ Tag search failed: <code>{html.escape(str(exc)[:200])}</code>")
+                    elif args[0].lower() == "add" and len(args) >= 2:
+                        rest = " ".join(args[1:]).strip()
+                        if "=" in rest:
+                            cname, _, tag_str = rest.partition("=")
+                            cname = cname.strip().lower()
+                            tags = [_norm_tag(t) for t in re.split(r"[|,\s]+", tag_str) if t.strip()]
+                        elif len(args) >= 3:
+                            cname = " ".join(args[1:-1]).strip().lower()
+                            tags = [_norm_tag(t) for t in re.split(r"[|,]+", args[-1]) if t.strip()]
+                        else:
+                            tag = _norm_tag(rest)
+                            cname = pretty_name(tag).lower()
+                            tags = [tag]
+                        if not cname or not tags:
+                            _send_admin_msg(cfg, chat_id, "Usage: <code>/char add reze=reze_(chainsaw_man)</code> or <code>/char add reze reze_(chainsaw_man)</code>")
+                        else:
+                            try:
+                                rows = dan_get_json(cfg, "tags.json", {
+                                    "search[name_comma]": ",".join(tags),
+                                    "limit": "20",
+                                    "only": "name,post_count",
+                                })
+                                counts = {r["name"]: int(r.get("post_count") or 0) for r in rows if isinstance(r, dict) and "name" in r}
+                                valid = [t for t in tags if counts.get(t, 0) > 0]
+                                if not valid:
+                                    _send_admin_msg(
+                                        cfg, chat_id,
+                                        f"❌ Tag(s) <code>{html.escape(', '.join(tags))}</code> have 0 posts on Danbooru.\n"
+                                        f"Try <code>/char find {html.escape(cname)}</code> first."
+                                    )
+                                else:
+                                    custom = dict(state.get("custom_chars") or {})
+                                    existing = list(custom.get(cname) or [])
+                                    merged = list(dict.fromkeys(existing + valid))
+                                    custom[cname] = merged
+                                    state.set("custom_chars", custom)
+                                    apply_state_overrides(cfg, state)
+                                    label = pretty_name(cname)
+                                    gender = _update_char_cache_incremental(cfg, label, merged, remove=False) or "pending"
+                                    cnt_str = ", ".join(f"{t} ({counts.get(t, 0):,})" for t in valid)
+                                    warn = (
+                                        f"\n⚠️ Below MIN_POSTS ({cfg.min_posts}) — may be skipped on full cache rebuild."
+                                        if all(counts.get(t, 0) < cfg.min_posts for t in valid) else ""
+                                    )
+                                    _send_admin_msg(
+                                        cfg, chat_id,
+                                        f"✅ Added <b>{html.escape(label)}</b> ({gender})\n"
+                                        f"Tags: <code>{html.escape(cnt_str)}</code>{warn}"
+                                    )
+                            except Exception as exc:
+                                _send_admin_msg(cfg, chat_id, f"❌ Could not validate tag on Danbooru: <code>{html.escape(str(exc)[:200])}</code>")
+                    elif args[0].lower() in ("del", "rm", "remove") and len(args) >= 2:
+                        cname = " ".join(args[1:]).strip().lower()
+                        custom = dict(state.get("custom_chars") or {})
+                        if cname in custom:
+                            del custom[cname]
+                            state.set("custom_chars", custom)
+                            apply_state_overrides(cfg, state)
+                            _update_char_cache_incremental(cfg, pretty_name(cname), [], remove=True)
+                            _send_admin_msg(cfg, chat_id, f"🗑 Removed custom character <b>{html.escape(pretty_name(cname))}</b>.")
+                        else:
+                            _send_admin_msg(cfg, chat_id, f"Custom character <code>{html.escape(cname)}</code> not found.")
+                    else:
+                        _send_admin_msg(cfg, chat_id, _build_chars_view(state))
                 elif cmd == "/ban":
                     if not args or not args[0].isdigit():
                         _send_admin_msg(cfg, chat_id, "Usage: <code>/ban &lt;danbooru_post_id&gt;</code>")
