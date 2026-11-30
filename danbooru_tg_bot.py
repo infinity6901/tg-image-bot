@@ -34,6 +34,9 @@ Setup
      EXCLUDE_TAGS=ai-generated,ai-assisted,comic,4koma,3koma,2koma   # "none" = no excludes
      GENDER=random                # random: every batch is all-female OR all-male, never mixed
                                   # female | male: always that one;  any: no restriction
+     FEMALE_CHANCE=65             # % chance of picking female when GENDER=random (or set MALE_CHANCE;
+                                  # 65 matches Genshin's ~2:1 roster; 50 = even coin flip)
+     GENDER_MAX_STREAK=2          # max identical genders in a row when GENDER=random (0 = no cap)
      EXTRA_HASHTAGS=              # extra hashtags added to EVERY album caption (default: none). The series
                                   # tag (#genshin_impact, #chainsaw_man, ...) is added automatically, only
                                   # when a character from that series is in the album.
@@ -340,6 +343,13 @@ class Config:
         self.gender = (e("GENDER") or "random").strip().lower()
         if self.gender not in ("random", "female", "male", "any"):
             self.gender = "random"
+        if (e("FEMALE_CHANCE") or "").strip():
+            self.female_chance = env_int("FEMALE_CHANCE", 65, 0, 100)
+        elif (e("MALE_CHANCE") or "").strip():
+            self.female_chance = 100 - env_int("MALE_CHANCE", 35, 0, 100)
+        else:
+            self.female_chance = 65
+        self.gender_max_streak = env_int("GENDER_MAX_STREAK", 2, 0, 100)
         tags = (e("EXTRA_HASHTAGS") or "").strip()
         self.hashtags = "" if tags.lower() == "none" else tags
         self.min_aspect = env_float("MIN_ASPECT", 0.6)
@@ -836,15 +846,45 @@ def get_characters(cfg: Config) -> Dict[str, dict]:
     return chars
 
 
-def pick_run_gender(cfg: Config, chars: Dict[str, dict]) -> str:
+def pick_run_gender(cfg: Config, chars: Dict[str, dict], state: Optional[State] = None) -> str:
     """Decide the gender for this whole batch so an album never mixes male and female."""
     if cfg.gender == "any":
         return "any"
-    enough = [g for g in ("female", "male")
-              if sum(1 for v in chars.values() if v["gender"] == g) >= cfg.count]
+    counts = {g: sum(1 for v in chars.values() if v["gender"] == g) for g in ("female", "male")}
+    enough = [g for g in ("female", "male") if counts[g] >= cfg.count]
+    if not enough:
+        return "any"
     if cfg.gender in ("female", "male"):
-        return cfg.gender if cfg.gender in enough else "any"
-    return random.choice(enough) if enough else "any"
+        if cfg.gender not in enough:
+            log(f"[WARN] GENDER={cfg.gender} only has {counts[cfg.gender]} character(s) (< {cfg.count}); falling back to 'any'")
+            return "any"
+        return cfg.gender
+
+    if len(enough) == 1:
+        only = enough[0]
+        other = "male" if only == "female" else "female"
+        log(
+            f"[WARN] only '{only}' has >= {cfg.count} characters ({other}={counts[other]}); "
+            "if characters.json was partially cached, delete it and restart"
+        )
+        return only
+
+    last_g, streak = "", 0
+    if state is not None:
+        rec = state.get("gender_streak")
+        if isinstance(rec, dict):
+            last_g = str(rec.get("gender") or "")
+            streak = int(rec.get("count") or 0)
+
+    if cfg.gender_max_streak > 0 and last_g in ("female", "male") and streak >= cfg.gender_max_streak:
+        chosen = "male" if last_g == "female" else "female"
+    else:
+        chosen = "female" if random.uniform(0, 100) < cfg.female_chance else "male"
+
+    if state is not None:
+        new_streak = (streak + 1) if chosen == last_g else 1
+        state.set("gender_streak", {"gender": chosen, "count": new_streak})
+    return chosen
 
 
 def pretty_name(tag: str) -> str:
@@ -1087,7 +1127,7 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
     return None
 
 
-def run_once(cfg: Config, hist: History, dry_run: bool = False) -> int:
+def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[State] = None) -> int:
     tmp_root = cfg.data_dir / "tmp"
     shutil.rmtree(tmp_root, ignore_errors=True)      # wipe leftovers of any crashed run
     tmp_root.mkdir(parents=True, exist_ok=True)
@@ -1097,7 +1137,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False) -> int:
         if not all_chars:
             log("[ERROR] no characters available")
             return 0
-        gender = pick_run_gender(cfg, all_chars)
+        gender = pick_run_gender(cfg, all_chars, state)
         labels = [l for l, v in all_chars.items() if gender == "any" or v["gender"] == gender]
         random.shuffle(labels)
         log(f"[INFO] this batch: {gender} characters ({len(labels)} to choose from)")
@@ -2069,7 +2109,7 @@ def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
     last_update_check = time.time()
     while not STOP.is_set():
         try:
-            n = run_once(cfg, hist)
+            n = run_once(cfg, hist, state=state)
             _Health.status_text = f"last run {time.strftime('%Y-%m-%d %H:%M:%S')}: {n} sent"
         except Exception as exc:                       # never let the loop die
             log(f"[ERROR] batch failed: {exc}")
@@ -2166,7 +2206,7 @@ def main() -> int:
     if args.loop:
         run_loop(cfg, hist, state)
         return 0
-    n = run_once(cfg, hist, dry_run=args.dry_run)
+    n = run_once(cfg, hist, dry_run=args.dry_run, state=state if not args.dry_run else None)
     return 0 if n else 1
 
 
