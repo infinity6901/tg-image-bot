@@ -241,7 +241,9 @@ def load_env_file(path: Path) -> None:
             val = val[1:val.find(val[0], 1)]            # quoted: take what is inside, ignore a trailing comment
         else:
             val = re.split(r"(?:^|\s)#", val, maxsplit=1)[0].strip()   # "KEY=   # note" -> empty
-        if key and key not in os.environ:
+        # Real env vars win, except TZ: container panels (Pterodactyl and friends) inject TZ=UTC into every
+        # server, which would silently shadow the TZ line the user put in .env.
+        if key and (key not in os.environ or key == "TZ"):
             os.environ[key] = val
 
 
@@ -1678,6 +1680,12 @@ def main() -> int:
         args.loop = True                              # hosts that cannot pass --loop: RUN_MODE=loop
 
     cfg = Config()
+    tzname = os.environ.get("TZ", "")
+    log(f"[INFO] timezone: {time.strftime('%Z (UTC%z)')}" + (f"  [TZ={tzname}]" if tzname else ""))
+    if tzname and time.timezone == 0 and not time.daylight and \
+            tzname.upper() not in ("UTC", "GMT", "UCT", "ETC/UTC", "ETC/GMT", "Z"):
+        log(f"[WARN] TZ={tzname} had no effect (no timezone database on this server?). "
+            "Use a fixed-offset form instead, e.g. TZ=IST-5:30 for India (the sign is reversed: UTC+5:30 = -5:30).")
     signal.signal(signal.SIGINT, lambda *_: STOP.set())
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, lambda *_: STOP.set())
