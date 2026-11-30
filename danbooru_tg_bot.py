@@ -93,6 +93,11 @@ Setup
      SELF_UPDATE_URL=             # default: the main branch of infinity6901/tg-image-bot (raw file)
      ADMIN_USER_ID=               # your numeric Telegram user id (or comma list) to enable the interactive
                                   # admin DM dashboard (/start, /status, /post, /pause, /set, /fav, /logs, /update)
+     BACKUP_GIST_ID=              # optional private GitHub Gist ID for automatic backup + auto-restore on wipe
+     GITHUB_TOKEN=                # GitHub token with 'gist' scope (needed when BACKUP_GIST_ID is set)
+     BACKUP_GIST_FILE=bot_backup.json  # filename inside the Gist (use bot1.json / bot2.json for two hosts)
+     BACKUP_INTERVAL_HOURS=12     # how often --loop auto-pushes a backup to the Gist (0 = manual /backup only)
+     BACKUP_CHAT_ID=              # optional Telegram chat/channel ID for /backup .zip files (default: admin DM)
      DANBOORU_LOGIN= / DANBOORU_API_KEY=    # optional, only if Danbooru rate-limits/blocks you
      DATA_DIR=./data              # put this on a persistent volume if your host has one
      PORT=                        # if set, serves a tiny "ok" page (hosts that need an open
@@ -131,6 +136,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -253,9 +259,10 @@ SESSION_STATS: Dict[str, object] = {
 # --------------------------------------------------------------------------------------
 
 def log(msg: str) -> None:
-    secret = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    if secret:
-        msg = msg.replace(secret, "***")
+    for env_k in ("TELEGRAM_BOT_TOKEN", "GITHUB_TOKEN"):
+        secret = os.environ.get(env_k, "")
+        if secret:
+            msg = msg.replace(secret, "***")
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
     LOG_RING.append(line)
     print(line, flush=True)
@@ -413,6 +420,11 @@ class Config:
         self.tg_api = (e("TELEGRAM_API") or "https://api.telegram.org").rstrip("/")
         self.port = env_int("PORT", 0, 0, 65535)
         self.admin_ids = {int(x) for x in re.findall(r"\d+", e("ADMIN_USER_ID") or "")}
+        self.backup_gist_id = (e("BACKUP_GIST_ID") or "").strip()
+        self.github_token = (e("GITHUB_TOKEN") or "").strip()
+        self.backup_gist_file = (e("BACKUP_GIST_FILE") or "bot_backup.json").strip() or "bot_backup.json"
+        self.backup_hours = env_float("BACKUP_INTERVAL_HOURS", 12.0)
+        self.backup_chat_id = (e("BACKUP_CHAT_ID") or "").strip()
         self.max_attempts = self.count * 10  # character tries per batch before giving up
 
     def check_telegram(self) -> None:
@@ -1617,6 +1629,17 @@ def run_extras(cfg: Config, hist: History, state: State, tick: bool = False) -> 
             run_hoyolab_official(cfg, state)
         except Exception as exc:
             log(f"[WARN] HoYoLAB official check failed: {exc}")
+    if (
+        cfg.backup_gist_id
+        and cfg.github_token
+        and cfg.backup_hours > 0
+        and time.time() - _EXTRA_TRIED.get("gist_backup", 0.0) >= cfg.backup_hours * 3600
+    ):
+        _EXTRA_TRIED["gist_backup"] = time.time()
+        try:
+            backup_to_gist(cfg)
+        except Exception as exc:
+            log(f"[WARN] scheduled Gist backup failed: {exc}")
 
 
 def _is_leap(year: int) -> bool:
@@ -2021,6 +2044,168 @@ def restart_self() -> None:
 
 
 # --------------------------------------------------------------------------------------
+# Backup & Restore (Private GitHub Gist auto-sync + Telegram .zip /backup & /restore)
+# --------------------------------------------------------------------------------------
+
+BACKUP_DATA_FILES = ("history.json", "state.json", "characters.json")
+
+
+def _gist_headers(cfg: Config) -> Dict[str, str]:
+    return {
+        "User-Agent": UA,
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {cfg.github_token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Content-Type": "application/json",
+    }
+
+
+def build_backup_payload(cfg: Config) -> dict:
+    """Bundle history.json, state.json, and characters.json into one JSON snapshot."""
+    files_obj: Dict[str, object] = {}
+    for fname in BACKUP_DATA_FILES:
+        fpath = cfg.data_dir / fname
+        if fpath.is_file():
+            try:
+                files_obj[fname] = json.loads(fpath.read_text(encoding="utf-8"))
+            except Exception as exc:
+                log(f"[WARN] backup skipped unreadable {fname}: {exc}")
+    return {
+        "v": 1,
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "chat_id": cfg.chat_id,
+        "files": files_obj,
+    }
+
+
+def apply_backup_payload(cfg: Config, payload: dict) -> List[str]:
+    """Write validated JSON files from a backup payload atomically into cfg.data_dir."""
+    files_obj = payload.get("files") if isinstance(payload, dict) else None
+    if not isinstance(files_obj, dict):
+        raise ValueError("backup JSON is missing 'files' object")
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    restored: List[str] = []
+    for fname in BACKUP_DATA_FILES:
+        if fname not in files_obj or not isinstance(files_obj[fname], dict):
+            continue
+        dest = cfg.data_dir / fname
+        tmp = dest.with_suffix(".tmp")
+        tmp.write_text(json.dumps(files_obj[fname], separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, dest)
+        restored.append(fname)
+    return restored
+
+
+def backup_to_gist(cfg: Config) -> str:
+    """Push current data/ snapshot to the configured private GitHub Gist."""
+    if not (cfg.backup_gist_id and cfg.github_token):
+        raise RuntimeError("BACKUP_GIST_ID and GITHUB_TOKEN are not set")
+    payload = build_backup_payload(cfg)
+    content = json.dumps(payload, separators=(",", ":"))
+    body = json.dumps({"files": {cfg.backup_gist_file: {"content": content}}}).encode("utf-8")
+    url = f"https://api.github.com/gists/{urllib.parse.quote(cfg.backup_gist_id)}"
+    req = urllib.request.Request(url, data=body, headers=_gist_headers(cfg), method="PATCH")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        r.read()
+    kb = len(content.encode("utf-8")) / 1024.0
+    log(f"[BACKUP] saved {cfg.backup_gist_file} to Gist ({kb:.1f} KB)")
+    return f"{cfg.backup_gist_file} ({kb:.1f} KB)"
+
+
+def restore_from_gist(cfg: Config) -> List[str]:
+    """Fetch snapshot from the configured private GitHub Gist and write into data/."""
+    if not (cfg.backup_gist_id and cfg.github_token):
+        raise RuntimeError("BACKUP_GIST_ID and GITHUB_TOKEN are not set")
+    url = f"https://api.github.com/gists/{urllib.parse.quote(cfg.backup_gist_id)}"
+    req = urllib.request.Request(url, headers=_gist_headers(cfg), method="GET")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        gist = json.loads(r.read().decode("utf-8"))
+    finfo = (gist.get("files") or {}).get(cfg.backup_gist_file)
+    if not isinstance(finfo, dict):
+        raise FileNotFoundError(f"'{cfg.backup_gist_file}' not found in Gist")
+    if finfo.get("truncated") and finfo.get("raw_url"):
+        rreq = urllib.request.Request(str(finfo["raw_url"]), headers=_gist_headers(cfg))
+        with urllib.request.urlopen(rreq, timeout=30) as rr:
+            raw_text = rr.read().decode("utf-8")
+    else:
+        raw_text = str(finfo.get("content") or "")
+    payload = json.loads(raw_text)
+    restored = apply_backup_payload(cfg, payload)
+    log(f"[BACKUP] restored {', '.join(restored)} from Gist ({cfg.backup_gist_file})")
+    return restored
+
+
+def maybe_auto_restore_gist(cfg: Config) -> None:
+    """On a fresh/wiped container (no history.json yet), auto-restore from Gist before loading state."""
+    if not (cfg.backup_gist_id and cfg.github_token):
+        return
+    if (cfg.data_dir / "history.json").is_file():
+        return
+    try:
+        restored = restore_from_gist(cfg)
+        if restored:
+            log(f"[INFO] fresh container auto-restored from Gist: {', '.join(restored)}")
+    except FileNotFoundError:
+        log(f"[INFO] Gist has no '{cfg.backup_gist_file}' yet; starting fresh")
+    except Exception as exc:
+        log(f"[WARN] Gist auto-restore skipped: {exc}")
+
+
+def create_backup_zip(cfg: Config, dest_zip: Path) -> List[str]:
+    """Create a portable .zip archive of data/ JSON files."""
+    added: List[str] = []
+    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname in BACKUP_DATA_FILES:
+            fpath = cfg.data_dir / fname
+            if fpath.is_file():
+                zf.write(fpath, arcname=fname)
+                added.append(fname)
+    return added
+
+
+def restore_from_zip(cfg: Config, zip_path: Path) -> List[str]:
+    """Validate and extract backup JSON files from a .zip archive into cfg.data_dir."""
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    restored: List[str] = []
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for fname in BACKUP_DATA_FILES:
+            if fname not in zf.namelist():
+                continue
+            raw = zf.read(fname).decode("utf-8")
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                continue
+            dest = cfg.data_dir / fname
+            tmp = dest.with_suffix(".tmp")
+            tmp.write_text(json.dumps(parsed, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, dest)
+            restored.append(fname)
+    if not restored:
+        raise ValueError("zip contained no valid history.json / state.json / characters.json")
+    return restored
+
+
+def _download_tg_file(cfg: Config, file_id: str, dest: Path, max_bytes: int = 20 * 1024 * 1024) -> None:
+    info = tg_call(cfg, "getFile", {"file_id": file_id})
+    fpath = str((info or {}).get("file_path") or "")
+    if not fpath:
+        raise RuntimeError("Telegram getFile returned no file_path")
+    url = f"{cfg.tg_api}/file/bot{cfg.token}/{fpath}"
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        total = 0
+        with open(dest, "wb") as fh:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise TooBig("backup file too large")
+                fh.write(chunk)
+
+
+# --------------------------------------------------------------------------------------
 # Interactive Admin DM Dashboard & Command Suite (stdlib only, persisted in state.json)
 # --------------------------------------------------------------------------------------
 
@@ -2041,6 +2226,8 @@ ADMIN_MENU_COMMANDS = [
     {"command": "logs", "description": "Show recent logs: /logs [count]"},
     {"command": "refreshchars", "description": "Rebuild character/gender cache"},
     {"command": "ban", "description": "Block Danbooru post: /ban <post_id>"},
+    {"command": "backup", "description": "Backup data/ to Gist + Telegram .zip"},
+    {"command": "restore", "description": "Restore from Gist or backup .zip"},
     {"command": "update", "description": "Pull latest script & restart now"},
     {"command": "restart", "description": "Restart bot process"},
     {"command": "help", "description": "Show all admin commands"},
@@ -2288,7 +2475,10 @@ def build_dashboard(cfg: Config, hist: History, state: State, banner: str = "") 
                 {"text": "📜 Logs", "callback_data": "view:logs"},
             ],
             [
+                {"text": "💾 Backup", "callback_data": "act:backup"},
                 {"text": "🔄 Update", "callback_data": "act:update"},
+            ],
+            [
                 {"text": "🧹 Chars", "callback_data": "act:refreshchars"},
                 {"text": "🔁 Refresh", "callback_data": "view:dash"},
             ],
@@ -2442,6 +2632,8 @@ def _build_help_view() -> str:
         "<b>Maintenance</b>",
         "• <code>/ban &lt;post_id&gt;</code> — Permanently block a Danbooru post",
         "• <code>/refreshchars</code> — Rebuild character/gender cache",
+        "• <code>/backup</code> — Backup data/ to GitHub Gist + send .zip",
+        "• <code>/restore</code> — Restore from Gist (<code>/restore gist</code>) or reply/send backup .zip",
         "• <code>/update</code> / <code>/restart</code> — Pull from GitHub or restart",
     ])
 
@@ -2587,6 +2779,9 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                     elif data == "act:refreshchars":
                         toast = "🧹 Rebuilding character cache..."
                         _queue_action("refreshchars", chat_id)
+                    elif data == "act:backup":
+                        toast = "💾 Backing up data..."
+                        _queue_action("backup", chat_id)
                     try:
                         tg_call(cfg, "answerCallbackQuery", {"callback_query_id": cb_id, "text": toast})
                     except Exception:
@@ -2597,7 +2792,8 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                 msg = upd.get("message") or {}
                 sender = (msg.get("from") or {}).get("id")
                 chat_id = str((msg.get("chat") or {}).get("id") or "")
-                text = str(msg.get("text") or "").strip()
+                text = str(msg.get("text") or msg.get("caption") or "").strip()
+                doc = msg.get("document") or (msg.get("reply_to_message") or {}).get("document")
                 if not sender or int(sender) not in cfg.admin_ids or not text.startswith("/"):
                     continue
                 parts = text.split()
@@ -2786,6 +2982,22 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                 elif cmd == "/restart":
                     _send_admin_msg(cfg, chat_id, "🔁 Restarting bot process...")
                     _queue_action("restart", chat_id)
+                elif cmd == "/backup":
+                    _send_admin_msg(cfg, chat_id, "💾 Creating backup...")
+                    _queue_action("backup", chat_id)
+                elif cmd == "/restore":
+                    if args and args[0].lower() == "gist":
+                        _send_admin_msg(cfg, chat_id, "📥 Restoring from GitHub Gist...")
+                        _queue_action("restore_gist", chat_id)
+                    elif isinstance(doc, dict) and doc.get("file_id"):
+                        _send_admin_msg(cfg, chat_id, "📥 Downloading & restoring backup .zip...")
+                        _queue_action("restore_zip", chat_id, {"file_id": str(doc["file_id"])})
+                    else:
+                        _send_admin_msg(
+                            cfg, chat_id,
+                            "Usage:\n• <code>/restore gist</code> — restore from private GitHub Gist\n"
+                            "• Send a <code>.zip</code> backup with caption <code>/restore</code> (or reply <code>/restore</code> to one)"
+                        )
         except TelegramError as exc:
             if not STOP.is_set():
                 log(f"[WARN] admin command poll error: {exc}")
@@ -2885,6 +3097,46 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                 SESSION_STATS["busy"] = "updating..."
                 last_update_check = _handle_self_update(cfg, last_update_check, force=True, reply_chat=chat_id)
             elif action == "restart":
+                restart_self()
+            elif action == "backup":
+                SESSION_STATS["busy"] = "backing up..."
+                notes: List[str] = []
+                if cfg.backup_gist_id and cfg.github_token:
+                    try:
+                        g_info = backup_to_gist(cfg)
+                        notes.append(f"☁️ Gist updated: <code>{html.escape(g_info)}</code>")
+                    except Exception as exc:
+                        notes.append(f"⚠️ Gist failed: <code>{html.escape(str(exc)[:180])}</code>")
+                zname = f"danbooru_backup_{time.strftime('%Y%m%d_%H%M')}.zip"
+                zpath = cfg.data_dir / zname
+                try:
+                    added = create_backup_zip(cfg, zpath)
+                    target_chat = cfg.backup_chat_id or chat_id
+                    if added and target_chat:
+                        cap = f"💾 <b>Backup</b> · <b>{html.escape(_resolve_chat_name(cfg))}</b>\nFiles: <code>{html.escape(', '.join(added))}</code>"
+                        tg_call(cfg, "sendDocument", {"chat_id": target_chat, "caption": cap, "parse_mode": "HTML"}, [("document", zname, zpath)])
+                        notes.append("📦 Telegram <code>.zip</code> sent.")
+                finally:
+                    zpath.unlink(missing_ok=True)
+                if chat_id and notes:
+                    _send_admin_msg(cfg, chat_id, "\n".join(notes))
+            elif action == "restore_gist":
+                SESSION_STATS["busy"] = "restoring..."
+                restored = restore_from_gist(cfg)
+                if chat_id:
+                    _send_admin_msg(cfg, chat_id, f"✅ Restored <code>{html.escape(', '.join(restored))}</code> from Gist. Restarting...")
+                restart_self()
+            elif action == "restore_zip":
+                SESSION_STATS["busy"] = "restoring..."
+                fid = str(payload.get("file_id") or "")
+                zpath = cfg.data_dir / "restore_tmp.zip"
+                try:
+                    _download_tg_file(cfg, fid, zpath)
+                    restored = restore_from_zip(cfg, zpath)
+                finally:
+                    zpath.unlink(missing_ok=True)
+                if chat_id:
+                    _send_admin_msg(cfg, chat_id, f"✅ Restored <code>{html.escape(', '.join(restored))}</code> from .zip. Restarting...")
                 restart_self()
         except Exception as exc:
             SESSION_STATS["errors"] = int(SESSION_STATS["errors"]) + 1
@@ -3017,6 +3269,7 @@ def main() -> int:
     if not args.dry_run:
         cfg.check_telegram()
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    maybe_auto_restore_gist(cfg)
     hist = History(cfg.data_dir / "history.json")
     state = State(cfg.data_dir / "state.json")
     if args.wallpaper:
