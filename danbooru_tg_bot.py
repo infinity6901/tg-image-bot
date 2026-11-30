@@ -1969,13 +1969,11 @@ def restart_self() -> None:
 def _admin_command_loop(cfg: Config, hist: History) -> None:
     """Background long-poller for admin DM commands (/update, /status). Requires ADMIN_USER_ID."""
     offset = 0
-    # Drop any old pending updates from before this process started
+    # Clear any leftover webhook (prevents HTTP 409) and drop old pending updates from before boot
     try:
-        old = tg_call(cfg, "getUpdates", {"timeout": "0", "allowed_updates": '["message"]'})
-        if isinstance(old, list) and old:
-            offset = int(old[-1]["update_id"]) + 1
-    except Exception:
-        pass
+        tg_call(cfg, "deleteWebhook", {"drop_pending_updates": "true"})
+    except Exception as exc:
+        log(f"[WARN] deleteWebhook failed: {exc}")
     log(f"[INFO] admin DM commands enabled (/update, /status) for {sorted(cfg.admin_ids)}")
     while not STOP.is_set():
         try:
@@ -2016,6 +2014,15 @@ def _admin_command_loop(cfg: Config, hist: History) -> None:
                         tg_call(cfg, "sendMessage", {"chat_id": chat_id, "text": reply})
                     except Exception:
                         pass
+        except TelegramError as exc:
+            if not STOP.is_set():
+                log(f"[WARN] admin command poll error: {exc}")
+                if exc.code == 409 and "webhook" in exc.desc.lower():
+                    try:
+                        tg_call(cfg, "deleteWebhook", {"drop_pending_updates": "true"})
+                    except Exception:
+                        pass
+                STOP.wait(60 if exc.code == 409 else 10)
         except Exception as exc:
             if not STOP.is_set():
                 log(f"[WARN] admin command poll error: {exc}")
