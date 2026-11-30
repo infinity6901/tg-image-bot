@@ -69,6 +69,12 @@ Setup
      BIRTHDAY_MESSAGE=            # first line of the album caption; {name} and {date} are filled in
                                   # (default: "🎂 Happy Birthday, {name}! 🎉")
      BIRTHDAY_IMAGES=5            # images in the spotlight album (1-10)
+     HOYOLAB_OFFICIAL=1           # 1 = watch Genshin Impact Official on HoYoLAB for official
+                                  # birthday art + quote cards and monthly calendar wallpapers
+     HOYOLAB_BIRTHDAYS=1          # 1 = post official HoYoLAB birthday art with <blockquote> quote
+     HOYOLAB_CALENDARS=1          # 1 = post official HoYoLAB monthly PC + mobile calendar wallpapers
+     HOYOLAB_UID=1015537          # HoYoLAB official Genshin Impact account UID
+     HOYOLAB_INTERVAL_MINUTES=60  # how often --loop checks HoYoLAB for new official posts
      INDEX_POSTS=0                # 1 = keep Female / Male / Other #hashtag index posts up to date
      INDEX_MESSAGE_IDS=           # ids of existing index posts to edit (survives redeploys, see README)
      INDEX_PIN=0                  # 1 = pin the first index post when it is created
@@ -92,7 +98,8 @@ Run
   python danbooru_tg_bot.py --once       # one batch now, then exit  (use with cron / schedulers)
   python danbooru_tg_bot.py --loop       # run forever, one batch every INTERVAL_MINUTES
   python danbooru_tg_bot.py --wallpaper pc|mobile   # send one wallpaper drop now and exit
-  python danbooru_tg_bot.py --post-index # publish / refresh the character index posts and exit
+  python danbooru_tg_bot.py --post-index     # publish / refresh the character index posts and exit
+  python danbooru_tg_bot.py --check-official # check HoYoLAB now for official birthday/calendar posts
 
 INTERVAL_MINUTES only matters for --loop. With --once the *scheduler* (cron, GitHub Actions'
 `schedule:` line, ...) decides how often the script runs.
@@ -194,6 +201,8 @@ BIRTHDAYS: Dict[str, str] = {
     "sucrose": "11-26", "kaeya": "11-30", "ganyu": "12-02", "nilou": "12-03", "chasca": "12-10",
     "neuvillette": "12-18", "layla": "12-19", "dori": "12-21", "gaming": "12-22",
     "illuga": "12-23", "tighnari": "12-29", "zhongli": "12-31",
+    "vesna": "02-04", "mitya": "02-08", "odette": "02-20", "valeriy": "03-24",
+    "vodyanitsa": "03-29", "lohen": "04-03", "nicole": "09-29", "prune": "11-20",
 }
 
 # Used only if the Danbooru tag lookup fails and there is no cache yet.
@@ -347,6 +356,11 @@ class Config:
         self.bday_minute = parse_clock("BIRTHDAY_HOUR", 8 * 60)
         self.bday_message = (e("BIRTHDAY_MESSAGE") or "🎂 Happy Birthday, {name}! 🎉").strip()
         self.bday_count = env_int("BIRTHDAY_IMAGES", 5, 1, 10)
+        self.hoyolab_official = (e("HOYOLAB_OFFICIAL") or "1").strip().lower() not in ("0", "false", "no", "off")
+        self.hoyolab_birthdays = (e("HOYOLAB_BIRTHDAYS") or "1").strip().lower() not in ("0", "false", "no", "off")
+        self.hoyolab_calendars = (e("HOYOLAB_CALENDARS") or "1").strip().lower() not in ("0", "false", "no", "off")
+        self.hoyolab_uid = (e("HOYOLAB_UID") or "1015537").strip()
+        self.hoyolab_interval = env_int("HOYOLAB_INTERVAL_MINUTES", 60, 5, 24 * 60)
         self.index_posts = (e("INDEX_POSTS") or "0").strip().lower() in ("1", "true", "yes", "on")
         self.index_ids = [int(x) for x in re.findall(r"\d+", e("INDEX_MESSAGE_IDS") or "")]
         self.index_pin = (e("INDEX_PIN") or "0").strip().lower() in ("1", "true", "yes", "on")
@@ -1533,10 +1547,275 @@ def run_extras(cfg: Config, hist: History, state: State, tick: bool = False) -> 
             update_index(cfg, state, chars)
         except Exception as exc:
             log(f"[ERROR] index update failed: {exc}")
+    if cfg.hoyolab_official and time.time() - _EXTRA_TRIED.get("hoyolab", 0.0) >= cfg.hoyolab_interval * 60:
+        _EXTRA_TRIED["hoyolab"] = time.time()
+        try:
+            run_hoyolab_official(cfg, state)
+        except Exception as exc:
+            log(f"[WARN] HoYoLAB official check failed: {exc}")
 
 
 def _is_leap(year: int) -> bool:
     return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+
+
+# --------------------------------------------------------------------------------------
+# HoYoLAB official watcher (birthday art + <blockquote> quote, monthly calendar wallpapers)
+# --------------------------------------------------------------------------------------
+
+HOYOLAB_API = "https://bbs-api-os.hoyolab.com/community/post/wapi/userPost"
+HOYOLAB_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_MONTH_RE = re.compile(
+    r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\b",
+    re.I,
+)
+_BDAY_TITLE_RE = re.compile(r"^happy\s+birthday,?\s+(.+?)\s*[!！.]*$", re.I)
+
+
+def _hoyolab_headers() -> Dict[str, str]:
+    return {
+        "User-Agent": HOYOLAB_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.hoyolab.com/",
+        "Origin": "https://www.hoyolab.com",
+        "x-rpc-language": "en-us",
+        "x-rpc-client_type": "4",
+    }
+
+
+def hoyolab_fetch_posts(cfg: Config, size: int = 20) -> List[dict]:
+    """Fetch recent posts from Genshin Impact Official on HoYoLAB (public JSON API)."""
+    url = f"{HOYOLAB_API}?{urllib.parse.urlencode({'uid': cfg.hoyolab_uid, 'size': str(size)})}"
+    req = urllib.request.Request(url, headers=_hoyolab_headers())
+    with urllib.request.urlopen(req, timeout=25) as r:
+        payload = json.loads(r.read().decode("utf-8"))
+    if int(payload.get("retcode") or 0) != 0:
+        raise RuntimeError(f"HoYoLAB API retcode {payload.get('retcode')}: {payload.get('message')}")
+    items = (payload.get("data") or {}).get("list") or []
+    return [it for it in items if isinstance(it, dict)]
+
+
+def extract_hoyolab_quote(post: dict) -> str:
+    """Extract clean character dialogue from a HoYoLAB post's structured_content or content."""
+    chunks: List[str] = []
+    sc = post.get("structured_content")
+    if isinstance(sc, str) and sc.strip():
+        try:
+            ops = json.loads(sc)
+            if isinstance(ops, list):
+                for op in ops:
+                    ins = op.get("insert") if isinstance(op, dict) else None
+                    if isinstance(ins, str):
+                        chunks.append(ins)
+        except ValueError:
+            pass
+    text = "".join(chunks)
+    if not text.strip():
+        raw = str(post.get("content") or "")
+        text = html.unescape(re.sub(r"<[^>]+>", "\n", raw))
+
+    lines: List[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        # Skip boilerplate footer lines, hashtags, and promo links
+        if (
+            low.startswith("#")
+            or "http://" in low
+            or "https://" in low
+            or low.startswith(("tap ", "click ", "visit ", "download ", "thank you to ", "illustrator:"))
+            or "hoyolab" in low
+            or "genshin impact" in low and len(line) < 45
+        ):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def classify_hoyolab_post(item: dict) -> Optional[Tuple[str, str]]:
+    """Return ('birthday', char_name) or ('calendar', subject) for matching official posts, else None."""
+    post = item.get("post") or {}
+    subject = str(post.get("subject") or "").strip()
+    if not subject:
+        return None
+    m = _BDAY_TITLE_RE.match(subject)
+    if m:
+        char_name = m.group(1).strip()
+        if char_name and len(char_name) <= 40:
+            return ("birthday", char_name)
+    low = subject.lower()
+    if "calendar" in low and ("wallpaper" in low or _MONTH_RE.search(low)):
+        return ("calendar", subject)
+    return None
+
+
+def format_official_birthday_caption(cfg: Config, char_name: str, quote: str) -> str:
+    """Format the official birthday card caption with Telegram's native HTML <blockquote>."""
+    tag = hashtag(char_name)
+    tag_parts = ["#GenshinImpact", tag] + cfg.hashtags.split()
+    seen: Set[str] = set()
+    uniq_tags: List[str] = []
+    for t in tag_parts:
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            uniq_tags.append(html.escape(t))
+    header = f"Happy Birthday, {html.escape(char_name)}!\n{' '.join(uniq_tags)}"
+    if not quote:
+        return header
+    # Keep total visible length safely under Telegram's 1,024-character photo caption cap
+    budget = max(80, 1000 - _visible_len(header) - 4)
+    q = quote.strip()
+    if len(q) > budget:
+        q = q[: budget - 1].rsplit(" ", 1)[0].rstrip(".,;:") + "…"
+    return f"{header}\n\n<blockquote>{html.escape(q)}</blockquote>"
+
+
+def _download_hoyolab_image(url: str, dest: Path, max_bytes: int = 10 * 1024 * 1024) -> None:
+    """Download an official HoYoLAB CDN image (strips resize/webp query params for full quality)."""
+    clean_url = url.split("?", 1)[0] if "x-oss-process=" in url else url
+    req = urllib.request.Request(clean_url, headers={"User-Agent": HOYOLAB_UA, "Referer": "https://www.hoyolab.com/"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        total = 0
+        with open(dest, "wb") as f:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise TooBig(f">{max_bytes / 1048576:.0f} MB")
+                f.write(chunk)
+    with open(dest, "rb") as f:
+        head = f.read(12)
+    ok = head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n" or \
+        (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+    if not ok:
+        dest.unlink(missing_ok=True)
+        raise IOError("HoYoLAB image response is not JPEG/PNG/WEBP")
+
+
+def run_hoyolab_official(cfg: Config, state: State, dry_run: bool = False) -> int:
+    """Check Genshin Impact Official on HoYoLAB and post any new birthday art or calendar wallpapers."""
+    if not (cfg.hoyolab_birthdays or cfg.hoyolab_calendars):
+        return 0
+    items = hoyolab_fetch_posts(cfg, size=20)
+    seen_ids: List[str] = [str(x) for x in (state.get("hoyolab_seen") or [])]
+    seen_set = set(seen_ids)
+    bday_done: Dict[str, List[str]] = dict(state.get("hoyolab_bday_done") or {})
+    now = time.time()
+    posted = 0
+
+    tmp_root = cfg.data_dir / "tmp_hoyo"
+    shutil.rmtree(tmp_root, ignore_errors=True)
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    try:
+        # Process oldest-first so chronological order is preserved
+        for item in reversed(items):
+            post = item.get("post") or {}
+            pid = str(post.get("post_id") or "").strip()
+            if not pid or pid in seen_set:
+                continue
+            created = int(post.get("created_at") or 0)
+            # Only post recent items (last 48h for birthdays, 72h for calendars) so a fresh start never spams
+            match = classify_hoyolab_post(item)
+            if not match:
+                continue
+            kind, title_val = match
+            max_age = 48 * 3600 if kind == "birthday" else 72 * 3600
+            if created and (now - created) > max_age:
+                seen_ids.append(pid)
+                seen_set.add(pid)
+                continue
+
+            img_urls = [
+                str(im.get("url") or "").strip()
+                for im in (item.get("image_list") or [])
+                if isinstance(im, dict) and im.get("url")
+            ]
+            if not img_urls:
+                continue
+
+            if kind == "birthday":
+                if not cfg.hoyolab_birthdays:
+                    continue
+                today = local_today()
+                done_today = bday_done.get(today, [])
+                if title_val.lower() in done_today:
+                    seen_ids.append(pid)
+                    seen_set.add(pid)
+                    continue
+                quote = extract_hoyolab_quote(post)
+                # HoYoverse often posts both the main illustration (with full quote) and a chibi post;
+                # prefer posts that actually carry the character's birthday message.
+                if not quote:
+                    continue
+                caption = format_official_birthday_caption(cfg, title_val, quote)
+                img_url = img_urls[0]
+                ext = Path(urllib.parse.urlparse(img_url.split("?", 1)[0]).path).suffix.lstrip(".").lower()
+                if ext not in ("jpg", "jpeg", "png"):
+                    ext = "jpg"
+                dest = tmp_root / f"hoyo_{pid}.{ext}"
+                _download_hoyolab_image(img_url, dest)
+                if dry_run:
+                    log(f"[DRY-RUN] HoYoLAB birthday: {title_val} (post {pid}, {len(quote)} chars quote)")
+                    posted += 1
+                    continue
+                safe_name = re.sub(r"[\W_]+", "", title_val) or "birthday"
+                flags, _ = _send_files(cfg, "photo", [(dest, f"{safe_name}_birthday.{ext}")], caption)
+                if any(flags):
+                    posted += 1
+                    done_today.append(title_val.lower())
+                    bday_done = {today: done_today}
+                    seen_ids.append(pid)
+                    seen_set.add(pid)
+                    log(f"[HOYOLAB] posted official birthday card for {title_val} (post {pid})")
+
+            elif kind == "calendar":
+                if not cfg.hoyolab_calendars:
+                    continue
+                files_to_send: List[Tuple[Path, str]] = []
+                for idx, u in enumerate(img_urls[:10], start=1):
+                    ext = Path(urllib.parse.urlparse(u.split("?", 1)[0]).path).suffix.lstrip(".").lower()
+                    if ext not in ("jpg", "jpeg", "png"):
+                        ext = "jpg"
+                    dest = tmp_root / f"hoyo_{pid}_{idx}.{ext}"
+                    try:
+                        _download_hoyolab_image(u, dest)
+                        files_to_send.append((dest, f"calendar_{pid}_{idx:02d}.{ext}"))
+                    except Exception as exc:
+                        log(f"[WARN] HoYoLAB calendar image {idx} skipped: {exc}")
+                if not files_to_send:
+                    continue
+                cap_tags = ["#GenshinImpact", "#genshin_impact"] + cfg.hashtags.split()
+                uniq: List[str] = []
+                s_low: Set[str] = set()
+                for t in cap_tags:
+                    if t and t.lower() not in s_low:
+                        s_low.add(t.lower())
+                        uniq.append(html.escape(t))
+                caption = f"🗓 {html.escape(title_val)}\n{' '.join(uniq)}"
+                if dry_run:
+                    log(f"[DRY-RUN] HoYoLAB calendar: {title_val} ({len(files_to_send)} image(s))")
+                    posted += 1
+                    continue
+                flags, _ = _send_files(cfg, "photo", files_to_send, caption)
+                if any(flags):
+                    posted += 1
+                    seen_ids.append(pid)
+                    seen_set.add(pid)
+                    log(f"[HOYOLAB] posted official calendar wallpapers: {title_val} ({sum(flags)} img)")
+
+        if not dry_run:
+            state.set("hoyolab_seen", seen_ids[-200:])
+            state.set("hoyolab_bday_done", bday_done)
+        return posted
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------------------
@@ -1567,6 +1846,12 @@ def run_check(cfg: Config) -> int:
     except Exception as exc:
         log(f"[FAIL] Danbooru: {exc}")
         ok = False
+    if cfg.hoyolab_official:
+        try:
+            hposts = hoyolab_fetch_posts(cfg, size=5)
+            log(f"[OK] HoYoLAB official feed reachable ({len(hposts)} recent post(s))")
+        except Exception as exc:
+            log(f"[WARN] HoYoLAB official feed unreachable (non-fatal): {exc}")
     return 0 if ok else 1
 
 
@@ -1690,8 +1975,9 @@ def main() -> int:
     mode.add_argument("--wallpaper", choices=("pc", "mobile"), help="send one wallpaper drop now and exit")
     mode.add_argument("--birthday", metavar="NAME", help="post that character's birthday spotlight now and exit")
     mode.add_argument("--post-index", action="store_true", help="publish/refresh the character index posts and exit")
+    mode.add_argument("--check-official", action="store_true", help="check HoYoLAB now for official birthday/calendar posts and exit")
     args = ap.parse_args()
-    if not any((args.once, args.loop, args.check, args.dry_run, args.wallpaper, args.post_index, args.birthday)) \
+    if not any((args.once, args.loop, args.check, args.dry_run, args.wallpaper, args.post_index, args.birthday, args.check_official)) \
             and (os.environ.get("RUN_MODE") or "").strip().lower() == "loop":
         args.loop = True                              # hosts that cannot pass --loop: RUN_MODE=loop
 
@@ -1727,6 +2013,10 @@ def main() -> int:
         return 0 if run_birthday(cfg, hist, label, chars[label]) else 1
     if args.post_index:
         update_index(cfg, state, apply_gender_overrides(cfg, get_characters(cfg)))
+        return 0
+    if args.check_official:
+        n = run_hoyolab_official(cfg, state)
+        log(f"[DONE] HoYoLAB official check complete ({n} item(s) posted)")
         return 0
     if args.loop:
         run_loop(cfg, hist, state)
