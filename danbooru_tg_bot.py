@@ -1974,7 +1974,7 @@ def _admin_command_loop(cfg: Config, hist: History) -> None:
         tg_call(cfg, "deleteWebhook", {"drop_pending_updates": "true"})
     except Exception as exc:
         log(f"[WARN] deleteWebhook failed: {exc}")
-    log(f"[INFO] admin DM commands enabled (/update, /status) for {sorted(cfg.admin_ids)}")
+    log(f"[INFO] admin DM commands enabled (/update, /status) for {len(cfg.admin_ids)} admin(s)")
     while not STOP.is_set():
         try:
             updates = tg_call(
