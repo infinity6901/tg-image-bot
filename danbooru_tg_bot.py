@@ -73,6 +73,8 @@ Setup
                                   # birthday art + quote cards and monthly calendar wallpapers
      HOYOLAB_BIRTHDAYS=1          # 1 = post official HoYoLAB birthday art with <blockquote> quote
      HOYOLAB_CALENDARS=1          # 1 = post official HoYoLAB monthly PC + mobile calendar wallpapers
+     HOYOLAB_SPECIALS=1           # 1 = post official holiday/festival art (Lantern Rite, New Year, etc.)
+     HOYOLAB_WALLPAPERS=1         # 1 = post official HoYoLAB version wallpaper series packs
      HOYOLAB_UID=1015537          # HoYoLAB official Genshin Impact account UID
      HOYOLAB_INTERVAL_MINUTES=60  # how often --loop checks HoYoLAB for new official posts
      INDEX_POSTS=0                # 1 = keep Female / Male / Other #hashtag index posts up to date
@@ -86,6 +88,8 @@ Setup
                                   # from GitHub, replace this file and restart. For hosts without git.
      SELF_UPDATE_HOURS=6          # how often --loop re-checks for a new version (0 = only at start)
      SELF_UPDATE_URL=             # default: the main branch of infinity6901/tg-image-bot (raw file)
+     ADMIN_USER_ID=               # your numeric Telegram user id (or comma list) to enable DM commands:
+                                  # /update (pull latest script & restart now) and /status
      DANBOORU_LOGIN= / DANBOORU_API_KEY=    # optional, only if Danbooru rate-limits/blocks you
      DATA_DIR=./data              # put this on a persistent volume if your host has one
      PORT=                        # if set, serves a tiny "ok" page (hosts that need an open
@@ -225,6 +229,9 @@ GENSHIN_LOWER = {n.lower() for n in GENSHIN_NAMES}
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
 UA = "danbooru-tg-bot/1.0 (+personal hobby bot)"
 STOP = threading.Event()
+WAKE = threading.Event()
+UPDATE_NOW = threading.Event()
+_UPDATE_REPLY_CHAT: List[str] = []
 
 
 # --------------------------------------------------------------------------------------
@@ -359,6 +366,8 @@ class Config:
         self.hoyolab_official = (e("HOYOLAB_OFFICIAL") or "1").strip().lower() not in ("0", "false", "no", "off")
         self.hoyolab_birthdays = (e("HOYOLAB_BIRTHDAYS") or "1").strip().lower() not in ("0", "false", "no", "off")
         self.hoyolab_calendars = (e("HOYOLAB_CALENDARS") or "1").strip().lower() not in ("0", "false", "no", "off")
+        self.hoyolab_specials = (e("HOYOLAB_SPECIALS") or "1").strip().lower() not in ("0", "false", "no", "off")
+        self.hoyolab_wallpapers = (e("HOYOLAB_WALLPAPERS") or "1").strip().lower() not in ("0", "false", "no", "off")
         self.hoyolab_uid = (e("HOYOLAB_UID") or "1015537").strip()
         self.hoyolab_interval = env_int("HOYOLAB_INTERVAL_MINUTES", 60, 5, 24 * 60)
         self.index_posts = (e("INDEX_POSTS") or "0").strip().lower() in ("1", "true", "yes", "on")
@@ -379,6 +388,7 @@ class Config:
         self.danbooru = (e("DANBOORU_URL") or "https://danbooru.donmai.us").rstrip("/")
         self.tg_api = (e("TELEGRAM_API") or "https://api.telegram.org").rstrip("/")
         self.port = env_int("PORT", 0, 0, 65535)
+        self.admin_ids = {int(x) for x in re.findall(r"\d+", e("ADMIN_USER_ID") or "")}
         self.max_attempts = self.count * 10  # character tries per batch before giving up
 
     def check_telegram(self) -> None:
@@ -1573,6 +1583,18 @@ _MONTH_RE = re.compile(
     re.I,
 )
 _BDAY_TITLE_RE = re.compile(r"^happy\s+birthday,?\s+(.+?)\s*[!！.]*$", re.I)
+_SPECIAL_TITLE_RE = re.compile(
+    r"\b(lantern\s+rite|new\s+year|lunar\s+new\s+year|christmas|halloween|"
+    r"valentine(?:'s)?|white\s+day|anniversary|mid-autumn|dragon\s+boat|"
+    r"children'?s\s+day|solstice|commemorative\s+illustration|illustration\s+of)\b",
+    re.I,
+)
+_HOYOLAB_PROMO_RE = re.compile(
+    r"\b(event\s+wish|web\s+event|giveaway|prize|merch|amazon|survey|concert|"
+    r"contest|tiktok|twitch|update\s+details|preview\s+page|special\s+program|"
+    r"maintenance|redeem|quiz|guide|ost\s+album|emoji|sticker|paimon'?s\s+paintings)\b",
+    re.I,
+)
 
 
 def _hoyolab_headers() -> Dict[str, str]:
@@ -1638,7 +1660,7 @@ def extract_hoyolab_quote(post: dict) -> str:
 
 
 def classify_hoyolab_post(item: dict) -> Optional[Tuple[str, str]]:
-    """Return ('birthday', char_name) or ('calendar', subject) for matching official posts, else None."""
+    """Return ('birthday'|'calendar'|'wallpaper'|'special', label) for matching official posts, else None."""
     post = item.get("post") or {}
     subject = str(post.get("subject") or "").strip()
     if not subject:
@@ -1651,7 +1673,32 @@ def classify_hoyolab_post(item: dict) -> Optional[Tuple[str, str]]:
     low = subject.lower()
     if "calendar" in low and ("wallpaper" in low or _MONTH_RE.search(low)):
         return ("calendar", subject)
+    if _HOYOLAB_PROMO_RE.search(low):
+        return None
+    if "wallpaper" in low:
+        return ("wallpaper", subject)
+    if _SPECIAL_TITLE_RE.search(low):
+        return ("special", subject)
     return None
+
+
+def format_official_special_caption(cfg: Config, title: str, quote: str = "", icon: str = "✨") -> str:
+    """Format an official holiday/festival or wallpaper pack caption with optional <blockquote>."""
+    tag_parts = ["#GenshinImpact", "#genshin_impact"] + cfg.hashtags.split()
+    seen: Set[str] = set()
+    uniq_tags: List[str] = []
+    for t in tag_parts:
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            uniq_tags.append(html.escape(t))
+    header = f"{icon} {html.escape(title)}\n{' '.join(uniq_tags)}"
+    if not quote:
+        return header
+    budget = max(80, 1000 - _visible_len(header) - 4)
+    q = quote.strip()
+    if len(q) > budget:
+        q = q[: budget - 1].rsplit(" ", 1)[0].rstrip(".,;:") + "…"
+    return f"{header}\n\n<blockquote>{html.escape(q)}</blockquote>"
 
 
 def format_official_birthday_caption(cfg: Config, char_name: str, quote: str) -> str:
@@ -1701,7 +1748,7 @@ def _download_hoyolab_image(url: str, dest: Path, max_bytes: int = 10 * 1024 * 1
 
 def run_hoyolab_official(cfg: Config, state: State, dry_run: bool = False) -> int:
     """Check Genshin Impact Official on HoYoLAB and post any new birthday art or calendar wallpapers."""
-    if not (cfg.hoyolab_birthdays or cfg.hoyolab_calendars):
+    if not (cfg.hoyolab_birthdays or cfg.hoyolab_calendars or cfg.hoyolab_specials or cfg.hoyolab_wallpapers):
         return 0
     items = hoyolab_fetch_posts(cfg, size=20)
     seen_ids: List[str] = [str(x) for x in (state.get("hoyolab_seen") or [])]
@@ -1775,8 +1822,12 @@ def run_hoyolab_official(cfg: Config, state: State, dry_run: bool = False) -> in
                     seen_set.add(pid)
                     log(f"[HOYOLAB] posted official birthday card for {title_val} (post {pid})")
 
-            elif kind == "calendar":
-                if not cfg.hoyolab_calendars:
+            elif kind in ("calendar", "wallpaper", "special"):
+                if kind == "calendar" and not cfg.hoyolab_calendars:
+                    continue
+                if kind == "wallpaper" and not cfg.hoyolab_wallpapers:
+                    continue
+                if kind == "special" and not cfg.hoyolab_specials:
                     continue
                 files_to_send: List[Tuple[Path, str]] = []
                 for idx, u in enumerate(img_urls[:10], start=1):
@@ -1786,21 +1837,16 @@ def run_hoyolab_official(cfg: Config, state: State, dry_run: bool = False) -> in
                     dest = tmp_root / f"hoyo_{pid}_{idx}.{ext}"
                     try:
                         _download_hoyolab_image(u, dest)
-                        files_to_send.append((dest, f"calendar_{pid}_{idx:02d}.{ext}"))
+                        files_to_send.append((dest, f"{kind}_{pid}_{idx:02d}.{ext}"))
                     except Exception as exc:
-                        log(f"[WARN] HoYoLAB calendar image {idx} skipped: {exc}")
+                        log(f"[WARN] HoYoLAB {kind} image {idx} skipped: {exc}")
                 if not files_to_send:
                     continue
-                cap_tags = ["#GenshinImpact", "#genshin_impact"] + cfg.hashtags.split()
-                uniq: List[str] = []
-                s_low: Set[str] = set()
-                for t in cap_tags:
-                    if t and t.lower() not in s_low:
-                        s_low.add(t.lower())
-                        uniq.append(html.escape(t))
-                caption = f"🗓 {html.escape(title_val)}\n{' '.join(uniq)}"
+                icon = {"calendar": "🗓", "wallpaper": "🖼", "special": "✨"}[kind]
+                quote = extract_hoyolab_quote(post) if kind == "special" else ""
+                caption = format_official_special_caption(cfg, title_val, quote=quote, icon=icon)
                 if dry_run:
-                    log(f"[DRY-RUN] HoYoLAB calendar: {title_val} ({len(files_to_send)} image(s))")
+                    log(f"[DRY-RUN] HoYoLAB {kind}: {title_val} ({len(files_to_send)} image(s))")
                     posted += 1
                     continue
                 flags, _ = _send_files(cfg, "photo", files_to_send, caption)
@@ -1808,7 +1854,7 @@ def run_hoyolab_official(cfg: Config, state: State, dry_run: bool = False) -> in
                     posted += 1
                     seen_ids.append(pid)
                     seen_set.add(pid)
-                    log(f"[HOYOLAB] posted official calendar wallpapers: {title_val} ({sum(flags)} img)")
+                    log(f"[HOYOLAB] posted official {kind}: {title_val} ({sum(flags)} img)")
 
         if not dry_run:
             state.set("hoyolab_seen", seen_ids[-200:])
@@ -1920,6 +1966,85 @@ def restart_self() -> None:
         log(f"[WARN] could not restart ({exc}); the new version will be used at the next start")
 
 
+def _admin_command_loop(cfg: Config, hist: History) -> None:
+    """Background long-poller for admin DM commands (/update, /status). Requires ADMIN_USER_ID."""
+    offset = 0
+    # Drop any old pending updates from before this process started
+    try:
+        old = tg_call(cfg, "getUpdates", {"timeout": "0", "allowed_updates": '["message"]'})
+        if isinstance(old, list) and old:
+            offset = int(old[-1]["update_id"]) + 1
+    except Exception:
+        pass
+    log(f"[INFO] admin DM commands enabled (/update, /status) for {sorted(cfg.admin_ids)}")
+    while not STOP.is_set():
+        try:
+            updates = tg_call(
+                cfg,
+                "getUpdates",
+                {"offset": str(offset), "timeout": "25", "allowed_updates": '["message"]'},
+            )
+            if not isinstance(updates, list):
+                continue
+            for upd in updates:
+                offset = max(offset, int(upd.get("update_id") or 0) + 1)
+                msg = upd.get("message") or {}
+                sender = (msg.get("from") or {}).get("id")
+                chat_id = str((msg.get("chat") or {}).get("id") or "")
+                text = str(msg.get("text") or "").strip()
+                if not sender or int(sender) not in cfg.admin_ids or not text.startswith("/"):
+                    continue
+                cmd = text.split()[0].split("@")[0].lower()
+                if cmd == "/update":
+                    try:
+                        tg_call(cfg, "sendMessage", {"chat_id": chat_id, "text": "🔄 Checking GitHub for updates..."})
+                    except Exception:
+                        pass
+                    _UPDATE_REPLY_CHAT.clear()
+                    _UPDATE_REPLY_CHAT.append(chat_id)
+                    UPDATE_NOW.set()
+                    WAKE.set()
+                elif cmd == "/status":
+                    reply = (
+                        f"🤖 Bot running\n"
+                        f"Status: {_Health.status_text}\n"
+                        f"History: {len(hist.ids):,} posts\n"
+                        f"Timezone: {time.strftime('%Z (UTC%z)')}\n"
+                        f"Interval: {cfg.interval} min | Self-update: {'on' if _env_on('SELF_UPDATE') else 'off'}"
+                    )
+                    try:
+                        tg_call(cfg, "sendMessage", {"chat_id": chat_id, "text": reply})
+                    except Exception:
+                        pass
+        except Exception as exc:
+            if not STOP.is_set():
+                log(f"[WARN] admin command poll error: {exc}")
+                STOP.wait(10)
+
+
+def _handle_self_update(cfg: Config, last_check: float, force: bool = False) -> float:
+    """Run self_update() when forced (/update) or when SELF_UPDATE_HOURS has elapsed."""
+    hours = env_float("SELF_UPDATE_HOURS", 6)
+    due = force or (_env_on("SELF_UPDATE") and hours > 0 and time.time() - last_check >= hours * 3600)
+    if not due:
+        return last_check
+    reply_chat = _UPDATE_REPLY_CHAT.pop(0) if _UPDATE_REPLY_CHAT else ""
+    result = self_update()
+    if reply_chat:
+        msg = {
+            "updated": "✅ Updated! Restarting now...",
+            "current": "Already on the latest version.",
+            "failed": "❌ Update check failed (see console logs).",
+        }.get(result, result)
+        try:
+            tg_call(cfg, "sendMessage", {"chat_id": reply_chat, "text": msg})
+        except Exception:
+            pass
+    if result == "updated":
+        restart_self()
+    return time.time()
+
+
 def start_health_server(port: int) -> None:
     server = HTTPServer(("0.0.0.0", port), _Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -1929,6 +2054,8 @@ def start_health_server(port: int) -> None:
 def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
     if cfg.port:
         start_health_server(cfg.port)
+    if cfg.admin_ids:
+        threading.Thread(target=_admin_command_loop, args=(cfg, hist), daemon=True).start()
     interval = cfg.interval * 60
     next_run = time.time()
     log(f"[INFO] loop started: {cfg.count} image(s) every {cfg.interval} min")
@@ -1941,20 +2068,27 @@ def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
             log(f"[ERROR] batch failed: {exc}")
         if state is not None and not STOP.is_set():
             run_extras(cfg, hist, state)
-        hours = env_float("SELF_UPDATE_HOURS", 6)
-        if _env_on("SELF_UPDATE") and hours > 0 and time.time() - last_update_check >= hours * 3600:
-            last_update_check = time.time()
-            if self_update() == "updated":
-                restart_self()
+        if not STOP.is_set():
+            forced = UPDATE_NOW.is_set()
+            UPDATE_NOW.clear()
+            last_update_check = _handle_self_update(cfg, last_update_check, force=forced)
         next_run += interval
         now = time.time()
         if next_run <= now:                            # fell behind (e.g. host slept): don't burst
             next_run = now + interval
         while not STOP.is_set():                       # sleep in 1-minute steps so scheduled posts
-            remaining = next_run - time.time()         # (wallpapers, birthdays) fire at their exact minute
+            remaining = next_run - time.time()         # (wallpapers, birthdays) & self-updates fire on time
             if remaining <= 0:
                 break
-            STOP.wait(min(remaining, 60.5 - time.time() % 60))     # wake just after each clock minute
+            WAKE.clear()
+            WAKE.wait(min(remaining, 60.5 - time.time() % 60))     # wake on clock minute or /update
+            if STOP.is_set():
+                break
+            if UPDATE_NOW.is_set():
+                UPDATE_NOW.clear()
+                last_update_check = _handle_self_update(cfg, last_update_check, force=True)
+            else:
+                last_update_check = _handle_self_update(cfg, last_update_check, force=False)
             if state is not None and not STOP.is_set() and time.time() < next_run - 1:
                 run_extras(cfg, hist, state, tick=True)
 
@@ -1988,9 +2122,13 @@ def main() -> int:
             tzname.upper() not in ("UTC", "GMT", "UCT", "ETC/UTC", "ETC/GMT", "Z"):
         log(f"[WARN] TZ={tzname} had no effect (no timezone database on this server?). "
             "Use a fixed-offset form instead, e.g. TZ=IST-5:30 for India (the sign is reversed: UTC+5:30 = -5:30).")
-    signal.signal(signal.SIGINT, lambda *_: STOP.set())
+    def _stop(*_args) -> None:
+        STOP.set()
+        WAKE.set()
+
+    signal.signal(signal.SIGINT, _stop)
     if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, lambda *_: STOP.set())
+        signal.signal(signal.SIGTERM, _stop)
 
     if args.check:
         return run_check(cfg)
