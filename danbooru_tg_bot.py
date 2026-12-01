@@ -120,8 +120,10 @@ INTERVAL_MINUTES only matters for --loop. With --once the *scheduler* (cron, Git
 from __future__ import annotations
 
 import argparse
+import copy
 import html
 import json
+import math
 import os
 import queue
 import random
@@ -130,6 +132,7 @@ import re
 import shutil
 import signal
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -140,7 +143,7 @@ import zipfile
 import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Deque, Dict, Iterator, List, Optional, Set, Tuple
 
 # --------------------------------------------------------------------------------------
 # Character data (resolved to Danbooru tags, then validated against the live API)
@@ -295,11 +298,19 @@ def env_int(name: str, default: int, lo: int = 0, hi: int = 10**9) -> int:
         return default
 
 
-def env_float(name: str, default: float) -> float:
+def env_float(name: str, default: float, lo: Optional[float] = None, hi: Optional[float] = None) -> float:
     try:
-        return float(os.environ.get(name, "").strip() or default)
+        raw = os.environ.get(name, "").strip()
+        val = float(raw) if raw else float(default)
+        if not math.isfinite(val):
+            return float(default)
+        if lo is not None and val < lo:
+            val = lo
+        if hi is not None and val > hi:
+            val = hi
+        return val
     except ValueError:
-        return default
+        return float(default)
 
 
 def env_list(name: str, default: str) -> List[str]:
@@ -330,6 +341,239 @@ def parse_clock(name: str, default_min: int) -> int:
     return default_min
 
 
+def _parse_hhmm(raw: str) -> Optional[int]:
+    m = re.fullmatch(r"(\d{1,2})[:.](\d{2})", raw.strip())
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return hh * 60 + mm
+    return None
+
+
+def parse_schedule_slots(raw: str) -> List[dict]:
+    """Parse '08:00=genshin:5, 13:00=characters:3, 21:30=highres' into sorted slot dicts.
+    Rejects duplicate HH:MM times with a warning (R3-07)."""
+    slots: List[dict] = []
+    seen_times: Set[str] = set()
+    for entry in re.split(r"[,;\n]+", raw or ""):
+        entry = entry.strip()
+        if not entry or "=" not in entry:
+            continue
+        t_part, _, spec = entry.partition("=")
+        mins = _parse_hhmm(t_part)
+        if mins is None:
+            continue
+        t_str = f"{mins // 60:02d}:{mins % 60:02d}"
+        if t_str in seen_times:
+            log(f"[WARN] duplicate SCHEDULE_SLOTS time '{t_str}' ignored")
+            continue
+        seen_times.add(t_str)
+        prof_part, _, cnt_part = spec.strip().partition(":")
+        prof = prof_part.strip().lower() or "genshin"
+        cnt = int(cnt_part.strip()) if cnt_part.strip().isdigit() else 0
+        slots.append({"min": mins, "time": t_str, "profile": prof, "count": cnt})
+    slots.sort(key=lambda s: s["min"])
+    return slots
+
+
+def parse_quiet_hours(raw: str) -> Optional[Tuple[int, int]]:
+    """Parse '23:30-07:00' -> (1410, 420), or None."""
+    txt = (raw or "").strip()
+    if not txt or "-" not in txt:
+        return None
+    a, _, b = txt.partition("-")
+    start, end = _parse_hhmm(a), _parse_hhmm(b)
+    if start is None or end is None or start == end:
+        return None
+    return (start, end)
+
+
+def in_quiet_hours(qh: Optional[Tuple[int, int]], now_min: Optional[int] = None) -> bool:
+    if not qh:
+        return False
+    if now_min is None:
+        lt = time.localtime()
+        now_min = lt.tm_hour * 60 + lt.tm_min
+    start, end = qh
+    if start < end:
+        return start <= now_min < end
+    return now_min >= start or now_min < end
+
+
+def _daily_posted_count(state: State, today: Optional[str] = None) -> int:
+    d = today or local_today()
+    rec = state.get("daily_counts")
+    if isinstance(rec, dict) and rec.get("date") == d:
+        return int(rec.get("count") or 0)
+    return 0
+
+
+def _bump_daily_posted(state: State, n: int, today: Optional[str] = None) -> int:
+    if n <= 0:
+        return _daily_posted_count(state, today)
+    d = today or local_today()
+
+    def _upd(data: Dict[str, object]) -> int:
+        rec = data.get("daily_counts")
+        cur = int(rec.get("count") or 0) if isinstance(rec, dict) and rec.get("date") == d else 0
+        new_c = cur + n
+        data["daily_counts"] = {"date": d, "count": new_c}
+        return new_c
+
+    return int(state.update(_upd))
+
+
+def _daily_remaining(cfg: Config, state: Optional[State], today: Optional[str] = None) -> Optional[int]:
+    """Return remaining posts allowed today under global DAILY_POST_LIMIT, or None if unlimited (R3-09)."""
+    limit = int(getattr(cfg, "daily_limit", 0) or 0)
+    if limit <= 0 or state is None:
+        return None
+    return max(0, limit - _daily_posted_count(state, today))
+
+
+def _init_scheduler_slots_for_day(cfg: Config, state: State, d: str, now_min: int) -> dict:
+    """Initialize daily scheduler_slots applying explicit MISSED_SLOT_POLICY (skip|latest|catchup) (R3-10)."""
+    policy = str(getattr(cfg, "missed_slot_policy", "skip") or "skip").strip().lower()
+    past = [s["time"] for s in cfg.schedule_slots if s["min"] < now_min]
+    if policy == "catchup":
+        skipped: List[str] = []
+    elif policy == "latest":
+        skipped = past[:-1] if len(past) > 1 else []
+    else:  # "skip" (default safe policy)
+        skipped = list(past)
+    sched = {
+        "date": d,
+        "done": [],
+        "skipped": skipped,
+        "awaiting_approval": [],
+        "progress": {},
+        "policy": policy,
+    }
+    state.set("scheduler_slots", sched)
+    return sched
+
+
+def _due_schedule_slot(cfg: Config, state: State, now_min: Optional[int] = None,
+                       today: Optional[str] = None) -> Optional[dict]:
+    """Return the earliest uncompleted/unskipped/non-awaiting slot whose time has arrived today (R3-03, R3-04, R3-10)."""
+    if not cfg.schedule_slots:
+        return None
+    d = today or local_today()
+    if now_min is None:
+        lt = time.localtime()
+        now_min = lt.tm_hour * 60 + lt.tm_min
+    sched = state.get("scheduler_slots")
+    if not isinstance(sched, dict) or sched.get("date") != d:
+        sched = _init_scheduler_slots_for_day(cfg, state, d, now_min)
+    blocked = (
+        set(sched.get("done") or [])
+        | set(sched.get("skipped") or [])
+        | set(sched.get("awaiting_approval") or [])
+    )
+    progress = sched.get("progress") if isinstance(sched.get("progress"), dict) else {}
+    for slot in cfg.schedule_slots:
+        t = slot["time"]
+        if t not in blocked and now_min >= slot["min"]:
+            out = dict(slot)
+            req = int(slot.get("count") or cfg.count)
+            prog = progress.get(t) if isinstance(progress.get(t), dict) else {}
+            delivered = int(prog.get("delivered") or 0)
+            out["requested"] = req
+            out["delivered"] = delivered
+            out["remaining"] = max(1, req - delivered)
+            return out
+    return None
+
+
+def _record_schedule_slot_progress(
+    state: State,
+    slot_time: str,
+    requested: int,
+    delivered_delta: int,
+    today: Optional[str] = None,
+) -> dict:
+    """Persist per-slot requested/delivered/remaining counts; mark done ONLY when target reached (R3-03)."""
+    d = today or local_today()
+
+    def _upd(data: Dict[str, object]) -> dict:
+        sched = data.get("scheduler_slots")
+        if not isinstance(sched, dict) or sched.get("date") != d:
+            sched = {"date": d, "done": [], "skipped": [], "awaiting_approval": [], "progress": {}}
+        prog_map = sched.get("progress")
+        if not isinstance(prog_map, dict):
+            prog_map = {}
+        cur = prog_map.get(slot_time)
+        if not isinstance(cur, dict):
+            cur = {"requested": max(1, int(requested)), "delivered": 0}
+        req = max(1, int(cur.get("requested") or requested))
+        deliv = int(cur.get("delivered") or 0) + max(0, int(delivered_delta))
+        rem = max(0, req - deliv)
+        status = "done" if rem == 0 else "partial"
+        rec = {"requested": req, "delivered": deliv, "remaining": rem, "status": status}
+        prog_map[slot_time] = rec
+        sched["progress"] = prog_map
+        if status == "done":
+            done = list(sched.get("done") or [])
+            if slot_time not in done:
+                done.append(slot_time)
+            sched["done"] = done
+            awaiting = [t for t in (sched.get("awaiting_approval") or []) if t != slot_time]
+            sched["awaiting_approval"] = awaiting
+        data["scheduler_slots"] = sched
+        return rec
+
+    return dict(state.update(_upd))
+
+
+def _mark_schedule_slot(state: State, slot_time: str, kind: str = "done", today: Optional[str] = None) -> None:
+    d = today or local_today()
+
+    def _upd(data: Dict[str, object]) -> None:
+        sched = data.get("scheduler_slots")
+        if not isinstance(sched, dict) or sched.get("date") != d:
+            sched = {"date": d, "done": [], "skipped": [], "awaiting_approval": [], "progress": {}}
+        bucket = list(sched.get(kind) or [])
+        if slot_time not in bucket:
+            bucket.append(slot_time)
+        sched[kind] = bucket
+        if kind in ("done", "skipped"):
+            sched["awaiting_approval"] = [t for t in (sched.get("awaiting_approval") or []) if t != slot_time]
+        data["scheduler_slots"] = sched
+
+    state.update(_upd)
+
+
+def _sync_slot_approval_state(state: State, slot_time: str, today: Optional[str] = None) -> None:
+    """When no pending approvals remain for slot_time, move it out of awaiting_approval -> done (R3-04)."""
+    if not slot_time:
+        return
+    d = today or local_today()
+
+    def _upd(data: Dict[str, object]) -> None:
+        aps = data.get("approvals")
+        still_pending = False
+        if isinstance(aps, dict):
+            for rec in aps.values():
+                if isinstance(rec, dict) and rec.get("slot_time") == slot_time:
+                    still_pending = True
+                    break
+        if still_pending:
+            return
+        sched = data.get("scheduler_slots")
+        if not isinstance(sched, dict) or sched.get("date") != d:
+            return
+        if slot_time in (sched.get("awaiting_approval") or []):
+            sched["awaiting_approval"] = [t for t in (sched.get("awaiting_approval") or []) if t != slot_time]
+            done = list(sched.get("done") or [])
+            if slot_time not in done:
+                done.append(slot_time)
+            sched["done"] = done
+            data["scheduler_slots"] = sched
+
+    state.update(_upd)
+
+
 class Config:
     def __init__(self) -> None:
         e = os.environ.get
@@ -337,6 +581,11 @@ class Config:
         self.chat_id = (e("TELEGRAM_CHAT_ID") or "").strip()
         self.count = env_int("IMAGES_PER_RUN", 5, 1, 10)
         self.interval = env_int("INTERVAL_MINUTES", 60, 1, 24 * 60)
+        self.schedule_slots = parse_schedule_slots(e("SCHEDULE_SLOTS") or "")
+        self.quiet_hours = parse_quiet_hours(e("QUIET_HOURS") or "")
+        self.daily_limit = env_int("DAILY_POST_LIMIT", 0, 0, 500)
+        msp = (e("MISSED_SLOT_POLICY") or "skip").strip().lower()
+        self.missed_slot_policy = msp if msp in ("skip", "latest", "catchup") else "skip"
         self.send_as = (e("SEND_AS") or "photo").strip().lower()
         if self.send_as not in ("photo", "document"):
             self.send_as = "photo"
@@ -372,12 +621,16 @@ class Config:
         self.gender_max_streak = env_int("GENDER_MAX_STREAK", 2, 0, 100)
         tags = (e("EXTRA_HASHTAGS") or "").strip()
         self.hashtags = "" if tags.lower() == "none" else tags
-        self.min_aspect = env_float("MIN_ASPECT", 0.6)
-        self.max_aspect = env_float("MAX_ASPECT", 1.2)
+        self.min_aspect = env_float("MIN_ASPECT", 0.6, lo=0.05, hi=20.0)
+        self.max_aspect = env_float("MAX_ASPECT", 1.2, lo=self.min_aspect, hi=20.0)
         self.base_alias_text = e("CHARACTER_TAGS") or ""
         self.alias_text = self.base_alias_text
         self.only_chars = [c.strip() for c in (e("CHARACTERS") or "").split(",") if c.strip()]
-        self.score_power = env_float("SCORE_WEIGHT", 1.0)
+        self.active_profile = (e("ACTIVE_PROFILE") or "genshin").strip().lower() or "genshin"
+        self.approval_mode = (e("APPROVAL_MODE") or "auto").strip().lower()
+        if self.approval_mode not in ("auto", "manual"):
+            self.approval_mode = "auto"
+        self.score_power = env_float("SCORE_WEIGHT", 1.0, lo=0.0, hi=10.0)
         self.artist_credit = (e("ARTIST_CREDIT") or "1").strip().lower() not in ("0", "false", "no", "off")
         self.wp_per_day = env_int("WALLPAPER_PER_DAY", 1, 0, 6)
         self.wp_minute = parse_clock("WALLPAPER_HOUR", 9 * 60)          # minutes after midnight
@@ -388,7 +641,7 @@ class Config:
         self.wp_send = (e("WALLPAPER_SEND") or "both").strip().lower()
         if self.wp_send not in ("both", "document"):
             self.wp_send = "both"
-        self.wp_max_bytes = int(env_float("WALLPAPER_MAX_MB", 8) * 1024 * 1024)
+        self.wp_max_bytes = int(env_float("WALLPAPER_MAX_MB", 8, lo=0.5, hi=50.0) * 1024 * 1024)
         self.wp_min_px = env_int("WALLPAPER_MIN_PX", 1920, 0, 20000)
         self.birthdays = (e("BIRTHDAYS") or "1").strip().lower() not in ("0", "false", "no", "off")
         self.bday_minute = parse_clock("BIRTHDAY_HOUR", 8 * 60)
@@ -410,6 +663,7 @@ class Config:
         self.fav_chance = env_int("FAVORITES_CHANCE", 65, 0, 100)
         self.fav_min = env_int("FAVORITES_MIN", 1, 0, 10)
         self.fav_max = env_int("FAVORITES_MAX", max(1, self.count // 2), 0, 10)
+        self.max_history = env_int("MAX_HISTORY", 50000, 1000, 500000)
         self.max_bytes = int(max(0.1, env_float("MAX_MB", 10.0)) * 1024 * 1024)
         if self.send_as == "photo":
             self.max_bytes = min(self.max_bytes, 10 * 1024 * 1024)  # Telegram's photo limit
@@ -441,10 +695,27 @@ class TooBig(Exception):
 
 
 class TelegramError(Exception):
-    def __init__(self, code: int, desc: str) -> None:
+    def __init__(self, code: int, desc: str, ambiguous: bool = False) -> None:
         super().__init__(f"Telegram error {code}: {desc}")
         self.code = code
         self.desc = desc
+        self.ambiguous = ambiguous
+
+
+_TG_WRITE_METHODS = {"sendPhoto", "sendDocument", "sendMediaGroup", "sendMessage"}
+_TG_MEDIA_400_HINTS = (
+    "image_process_failed", "photo_invalid_dimensions", "photo_ext_invalid",
+    "photo_save_file_invalid", "wrong file identifier", "file is too big",
+    "failed to get http url content", "media_invalid", "wrong type of the web page content",
+)
+
+
+def _is_permanent_media_error(exc: TelegramError) -> bool:
+    """True only for post-specific invalid media 400s (never 403/permission/chat errors)."""
+    if exc.ambiguous or exc.code != 400:
+        return False
+    low = exc.desc.lower()
+    return any(h in low for h in _TG_MEDIA_400_HINTS)
 
 
 def _danbooru_headers(cfg: Config, accept: str = "application/json") -> Dict[str, str]:
@@ -557,6 +828,7 @@ def _multipart(fields: Dict[str, str], files: List[Tuple[str, str, Path]]):
 def tg_call(cfg: Config, method: str, fields: Dict[str, str],
             files: Optional[List[Tuple[str, str, Path]]] = None):
     url = f"{cfg.tg_api}/bot{cfg.token}/{method}"
+    is_write = method in _TG_WRITE_METHODS
     last_err: Optional[TelegramError] = None
     for attempt in range(4):
         if files:
@@ -578,92 +850,1093 @@ def tg_call(cfg: Config, method: str, fields: Dict[str, str],
             except Exception:
                 resp = {"ok": False, "error_code": exc.code, "description": f"HTTP {exc.code}"}
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            last_err = TelegramError(0, f"network error: {exc}")
+            last_err = TelegramError(0, f"network error: {exc}", ambiguous=is_write)
+            if is_write:
+                raise last_err                        # avoid duplicate sends on timeout/reset
             time.sleep(3 * (attempt + 1))
             continue
         if resp.get("ok"):
             return resp.get("result")
         code = int(resp.get("error_code") or 0)
         desc = str(resp.get("description") or "unknown error")
-        last_err = TelegramError(code, desc)
+        last_err = TelegramError(code, desc, ambiguous=(is_write and code >= 500))
         if code == 429:
             time.sleep(min(int((resp.get("parameters") or {}).get("retry_after", 5)) + 1, 60))
             continue
         if code >= 500:
+            if is_write:
+                raise last_err                        # 5xx on write may have already delivered
             time.sleep(3 * (attempt + 1))
             continue
         raise last_err  # 4xx: retrying will not help
-    raise last_err or TelegramError(0, "failed")
+    raise last_err or TelegramError(0, "failed", ambiguous=is_write)
 
 
 # --------------------------------------------------------------------------------------
 # History (what was already sent)
 # --------------------------------------------------------------------------------------
 
+def _atomic_write_json(path: Path, obj: object) -> None:
+    """Write JSON via a unique sibling temp file + os.replace so concurrent writes never collide."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, separators=(",", ":"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 class History:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, max_entries: int = 50000) -> None:
         self.path = path
+        self.max_entries = max(100, int(max_entries))
+        self._lock = threading.RLock()
         self.ids: Set[int] = set()
         self.md5: Set[str] = set()
+        self._id_order: Deque[int] = deque()
+        self._md5_order: Deque[str] = deque()
         if path.is_file():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                self.ids = {int(i) for i in data.get("ids", [])}
-                self.md5 = {str(m) for m in data.get("md5", [])}
+                raw_ids = [int(i) for i in data.get("ids", [])][-self.max_entries:]
+                raw_md5 = [str(m) for m in data.get("md5", []) if m][-self.max_entries:]
+                self.ids = set(raw_ids)
+                self.md5 = set(raw_md5)
+                self._id_order = deque(raw_ids)
+                self._md5_order = deque(raw_md5)
             except Exception as exc:
-                backup = path.with_suffix(".corrupt")
+                backup = path.with_suffix(f".corrupt.{int(time.time())}")
                 shutil.copy2(path, backup)
                 log(f"[WARN] history file unreadable ({exc}); kept a copy at {backup.name}, starting fresh")
 
     def seen(self, post_id: int, md5: str) -> bool:
-        return post_id in self.ids or (bool(md5) and md5 in self.md5)
+        with self._lock:
+            return post_id in self.ids or (bool(md5) and md5 in self.md5)
+
+    def _append_pair(self, post_id: int, md5: str) -> None:
+        if post_id not in self.ids:
+            self.ids.add(post_id)
+            self._id_order.append(post_id)
+            while len(self._id_order) > self.max_entries:
+                evicted = self._id_order.popleft()
+                self.ids.discard(evicted)
+        if md5 and md5 not in self.md5:
+            self.md5.add(md5)
+            self._md5_order.append(md5)
+            while len(self._md5_order) > self.max_entries:
+                evicted_m = self._md5_order.popleft()
+                self.md5.discard(evicted_m)
 
     def add(self, post_id: int, md5: str) -> None:
-        self.ids.add(post_id)
-        if md5:
-            self.md5.add(md5)
-        self._save()
+        with self._lock:
+            self._append_pair(post_id, md5)
+            self._save()
 
     def add_many(self, pairs: List[Tuple[int, str]]) -> None:
-        for post_id, md5 in pairs:
-            self.ids.add(post_id)
-            if md5:
-                self.md5.add(md5)
-        self._save()                                      # one disk write for the whole album
+        with self._lock:
+            for post_id, md5 in pairs:
+                self._append_pair(post_id, md5)
+            self._save()                                  # one disk write for the whole album
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"ids": sorted(self.ids), "md5": sorted(self.md5)},
-                                  separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, self.path)
+        _atomic_write_json(self.path, {"ids": list(self._id_order), "md5": list(self._md5_order)})
 
 
 class State:
-    """Tiny key/value store (data/state.json) for 'already done today' markers and index post ids."""
+    """Thread-safe key/value store (data/state.json) for schedules, overrides, and index post ids."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._lock = threading.RLock()
         self.fresh = not path.is_file()                  # True after a redeploy wiped data/
         self.data: Dict[str, object] = {}
         if not self.fresh:
             try:
-                self.data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
+                    raise ValueError("state root is not a JSON object")
+                self.data = loaded
+            except Exception as exc:
+                backup = path.with_suffix(f".corrupt.{int(time.time())}")
+                try:
+                    shutil.copy2(path, backup)
+                except OSError:
+                    pass
+                log(f"[WARN] state file unreadable ({exc}); kept a copy at {backup.name}, starting fresh")
                 self.data = {}
 
     def get(self, key: str, default=None):
-        return self.data.get(key, default)
+        with self._lock:
+            return copy.deepcopy(self.data.get(key, default))
 
     def set(self, key: str, value) -> None:
-        self.data[key] = value
+        with self._lock:
+            self.data[key] = copy.deepcopy(value)
+            try:
+                _atomic_write_json(self.path, self.data)
+            except OSError as exc:
+                log(f"[ERROR] failed to save state.json ({key}): {exc}")
+
+    def update(self, fn) -> object:
+        """Atomically read-modify-write the entire state dict under lock."""
+        with self._lock:
+            result = fn(self.data)
+            try:
+                _atomic_write_json(self.path, self.data)
+            except OSError as exc:
+                log(f"[ERROR] failed to save state.json (update): {exc}")
+            return copy.deepcopy(result)
+
+
+STATE_SCHEMA_VERSION = 2
+JOB_TYPES = ("DISCOVER", "PUBLISH", "RETRY", "BACKUP", "RESTORE", "MAINTENANCE")
+MAX_JOB_HISTORY = 50
+
+
+def _safe_schema_version(val: object) -> Optional[int]:
+    """Parse schema_version defensively without raising ValueError/TypeError (R3-02)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return int(s)
+    return None
+
+
+def _default_state_sections(data: Dict[str, object]) -> List[str]:
+    """Normalize required vNext schema_version=2 sections and nested containers by type (R3-02, 4.3).
+    Returns a list of repaired field paths."""
+    repaired: List[str] = []
+    if _safe_schema_version(data.get("schema_version")) is None:
+        if "schema_version" in data:
+            repaired.append("schema_version")
+        data["schema_version"] = STATE_SCHEMA_VERSION
+
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict):
+        if "jobs" in data:
+            repaired.append("jobs")
+        jobs = {}
+    for sub in ("pending", "completed", "failed"):
+        if not isinstance(jobs.get(sub), list):
+            if sub in jobs:
+                repaired.append(f"jobs.{sub}")
+            jobs[sub] = []
+    data["jobs"] = jobs
+
+    q = data.get("queue")
+    if not isinstance(q, dict):
+        if "queue" in data:
+            repaired.append("queue")
+        q = {}
+    for sub in ("pending", "processing", "completed", "failed"):
+        if not isinstance(q.get(sub), list):
+            if sub in q:
+                repaired.append(f"queue.{sub}")
+            q[sub] = []
+    data["queue"] = q
+
+    mon = data.get("monitoring")
+    if not isinstance(mon, dict):
+        if "monitoring" in data:
+            repaired.append("monitoring")
+        mon = {}
+    for sub in ("last_success", "last_errors", "alert_ts"):
+        if not isinstance(mon.get(sub), dict):
+            if sub in mon:
+                repaired.append(f"monitoring.{sub}")
+            mon[sub] = {}
+    cf = mon.get("consecutive_failures")
+    if isinstance(cf, bool) or not isinstance(cf, int):
+        if "consecutive_failures" in mon:
+            repaired.append("monitoring.consecutive_failures")
+        mon["consecutive_failures"] = 0
+    data["monitoring"] = mon
+
+    for dict_sec in ("approvals", "confirmations"):
+        if dict_sec in data and not isinstance(data.get(dict_sec), dict):
+            repaired.append(dict_sec)
+            data[dict_sec] = {}
+
+    an = data.get("analytics")
+    if an is not None:
+        if not isinstance(an, dict):
+            repaired.append("analytics")
+            data["analytics"] = {"daily": {}}
+        elif "daily" in an and not isinstance(an.get("daily"), dict):
+            repaired.append("analytics.daily")
+            an["daily"] = {}
+
+    return repaired
+
+
+def validate_state_schema(data: object) -> bool:
+    """Validate that state is a dict with required vNext.1 top-level & nested containers (R3-02, 4.3)."""
+    if not isinstance(data, dict):
+        return False
+    ver = _safe_schema_version(data.get("schema_version"))
+    if ver is None or ver < STATE_SCHEMA_VERSION:
+        return False
+    for sec in ("jobs", "queue", "monitoring"):
+        if not isinstance(data.get(sec), dict):
+            return False
+    for sub in ("pending", "completed", "failed"):
+        if not isinstance(data["jobs"].get(sub), list):
+            return False
+    for sub in ("pending", "processing", "completed", "failed"):
+        if not isinstance(data["queue"].get(sub), list):
+            return False
+    mon = data["monitoring"]
+    for sub in ("last_success", "last_errors", "alert_ts"):
+        if not isinstance(mon.get(sub), dict):
+            return False
+    if isinstance(mon.get("consecutive_failures"), bool) or not isinstance(mon.get("consecutive_failures"), int):
+        return False
+    for dict_sec in ("approvals", "confirmations"):
+        if dict_sec in data and not isinstance(data.get(dict_sec), dict):
+            return False
+    return True
+
+
+def migrate_state(state: State) -> bool:
+    """Idempotently migrate & repair state.json to STATE_SCHEMA_VERSION with a pre-migration backup (R3-02)."""
+    changed = False
+
+    def _do(data: Dict[str, object]) -> bool:
+        nonlocal changed
+        raw_v = data.get("schema_version")
+        cur_v = _safe_schema_version(raw_v)
+        if cur_v is not None and cur_v > STATE_SCHEMA_VERSION:
+            log(f"[WARN] state.json schema_version={cur_v} is newer than supported {STATE_SCHEMA_VERSION}; preserving version")
+            repaired = _default_state_sections(data)
+            if repaired:
+                log(f"[WARN] repaired malformed state field(s): {', '.join(repaired)}")
+                changed = True
+                return True
+            return False
+        if cur_v is not None and cur_v >= STATE_SCHEMA_VERSION and validate_state_schema(data):
+            return False
+        # Save a pre-migration backup when upgrading or repairing an existing file on disk
+        if state.path.is_file():
+            bak = state.path.with_name(f"{state.path.stem}.pre_v{STATE_SCHEMA_VERSION}.bak")
+            if not bak.exists():
+                try:
+                    shutil.copy2(state.path, bak)
+                    log(f"[INFO] saved pre-migration state backup: {bak.name}")
+                except OSError as exc:
+                    log(f"[WARN] could not write pre-migration backup: {exc}")
+        if cur_v is None and raw_v is not None:
+            log(f"[WARN] invalid schema_version {raw_v!r}; repairing to {STATE_SCHEMA_VERSION}")
+        repaired = _default_state_sections(data)
+        data["schema_version"] = STATE_SCHEMA_VERSION
+        if repaired:
+            log(f"[WARN] repaired malformed state field(s): {', '.join(repaired)}")
+        if not validate_state_schema(data):
+            raise RuntimeError("state schema validation failed after migration")
+        changed = True
+        return True
+
+    state.update(_do)
+    return changed
+
+
+class JobManager:
+    """Lightweight persistent job manager stored in state.json['jobs'] (vNext.1)."""
+
+    def __init__(self, state: State, max_history: int = MAX_JOB_HISTORY) -> None:
+        self.state = state
+        self.max_history = max(10, int(max_history))
+
+    def recover_stale_jobs(self) -> int:
+        """Reset any jobs left in 'running' after a crash/restart back to 'pending' or 'failed'."""
+        now = time.time()
+
+        def _rec(data: Dict[str, object]) -> int:
+            _default_state_sections(data)
+            jobs = data["jobs"]
+            recovered = 0
+            still_pending: List[dict] = []
+            for job in jobs["pending"]:
+                if not isinstance(job, dict):
+                    continue
+                if job.get("status") == "running":
+                    recovered += 1
+                    job["updated_at"] = now
+                    if int(job.get("attempts") or 0) >= int(job.get("max_attempts") or 3):
+                        job["status"] = "failed"
+                        job["last_error"] = job.get("last_error") or "interrupted at max attempts"
+                        jobs["failed"].append(job)
+                        continue
+                    job["status"] = "pending"
+                    job["next_attempt"] = now
+                still_pending.append(job)
+            jobs["pending"] = still_pending
+            jobs["completed"] = jobs["completed"][-self.max_history:]
+            jobs["failed"] = jobs["failed"][-self.max_history:]
+            return recovered
+
+        count = int(self.state.update(_rec))
+        if count:
+            log(f"[INFO] recovered {count} interrupted job(s) from previous run")
+        return count
+
+    def enqueue(self, job_type: str, payload: Optional[dict] = None, max_attempts: int = 3,
+                dedupe_key: str = "") -> dict:
+        jtype = job_type.upper()
+        if jtype not in JOB_TYPES:
+            raise ValueError(f"unknown job type: {job_type}")
+        now = time.time()
+        job = {
+            "id": f"{jtype.lower()}_{int(now)}_{uuid.uuid4().hex[:6]}",
+            "type": jtype,
+            "status": "pending",
+            "attempts": 0,
+            "max_attempts": max(1, int(max_attempts)),
+            "next_attempt": now,
+            "created_at": now,
+            "updated_at": now,
+            "payload": copy.deepcopy(payload or {}),
+            "dedupe_key": dedupe_key,
+            "last_error": "",
+        }
+
+        def _add(data: Dict[str, object]) -> dict:
+            _default_state_sections(data)
+            if dedupe_key:
+                for existing in data["jobs"]["pending"]:
+                    if isinstance(existing, dict) and existing.get("dedupe_key") == dedupe_key:
+                        return existing
+            data["jobs"]["pending"].append(job)
+            return job
+
+        return dict(self.state.update(_add))
+
+    @staticmethod
+    def _normalize_job(job: object) -> Optional[dict]:
+        if not isinstance(job, dict) or not str(job.get("id") or "").strip():
+            return None
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.data, separators=(",", ":")), encoding="utf-8")
-            os.replace(tmp, self.path)
-        except OSError:
-            pass
+            job["attempts"] = int(job.get("attempts") or 0)
+            job["max_attempts"] = max(1, int(job.get("max_attempts") or 3))
+            job["next_attempt"] = float(job.get("next_attempt") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(job.get("payload"), dict):
+            job["payload"] = {}
+        return job
+
+    def claim(self, job_id: str) -> Optional[dict]:
+        """Atomically claim a specific pending job by exact ID (R4-03)."""
+        now = time.time()
+
+        def _claim_id(data: Dict[str, object]) -> Optional[dict]:
+            _default_state_sections(data)
+            kept: List[dict] = []
+            claimed_job: Optional[dict] = None
+            for raw in list(data["jobs"]["pending"]):
+                job = self._normalize_job(raw)
+                if job is None:
+                    log("[WARN] quarantining malformed job record in jobs.pending")
+                    data["jobs"]["failed"].append({"raw": repr(raw)[:200], "status": "failed", "last_error": "malformed record quarantined", "updated_at": now})
+                    continue
+                if (
+                    claimed_job is None
+                    and job.get("id") == job_id
+                    and job.get("status") == "pending"
+                    and float(job.get("next_attempt") or 0) <= now
+                ):
+                    job["status"] = "running"
+                    job["attempts"] = int(job.get("attempts") or 0) + 1
+                    job["updated_at"] = now
+                    claimed_job = copy.deepcopy(job)
+                kept.append(job)
+            data["jobs"]["pending"] = kept
+            data["jobs"]["failed"] = data["jobs"]["failed"][-self.max_history:]
+            return claimed_job
+
+        return self.state.update(_claim_id)
+
+    def claim_next(self, job_types: Optional[Tuple[str, ...]] = None) -> Optional[dict]:
+        now = time.time()
+
+        def _claim(data: Dict[str, object]) -> Optional[dict]:
+            _default_state_sections(data)
+            kept: List[dict] = []
+            claimed_job: Optional[dict] = None
+            for raw in list(data["jobs"]["pending"]):
+                job = self._normalize_job(raw)
+                if job is None:
+                    log("[WARN] quarantining malformed job record in jobs.pending")
+                    data["jobs"]["failed"].append({"raw": repr(raw)[:200], "status": "failed", "last_error": "malformed record quarantined", "updated_at": now})
+                    continue
+                if (
+                    claimed_job is None
+                    and job.get("status") == "pending"
+                    and (not job_types or job.get("type") in job_types)
+                    and float(job.get("next_attempt") or 0) <= now
+                ):
+                    job["status"] = "running"
+                    job["attempts"] = int(job.get("attempts") or 0) + 1
+                    job["updated_at"] = now
+                    claimed_job = copy.deepcopy(job)
+                kept.append(job)
+            data["jobs"]["pending"] = kept
+            data["jobs"]["failed"] = data["jobs"]["failed"][-self.max_history:]
+            return claimed_job
+
+        return self.state.update(_claim)
+
+    def complete(self, job_id: str) -> None:
+        now = time.time()
+
+        def _done(data: Dict[str, object]) -> None:
+            _default_state_sections(data)
+            jobs = data["jobs"]
+            kept: List[dict] = []
+            for job in jobs["pending"]:
+                if isinstance(job, dict) and job.get("id") == job_id:
+                    job["status"] = "completed"
+                    job["updated_at"] = now
+                    jobs["completed"].append(job)
+                else:
+                    kept.append(job)
+            jobs["pending"] = kept
+            jobs["completed"] = jobs["completed"][-self.max_history:]
+
+        self.state.update(_done)
+
+    def fail(self, job_id: str, error: str, retryable: bool = True, backoff_base: float = 30.0) -> str:
+        now = time.time()
+
+        def _fail(data: Dict[str, object]) -> str:
+            _default_state_sections(data)
+            jobs = data["jobs"]
+            kept: List[dict] = []
+            final_status = "failed"
+            for job in jobs["pending"]:
+                if isinstance(job, dict) and job.get("id") == job_id:
+                    job["last_error"] = str(error)[:400]
+                    job["updated_at"] = now
+                    attempts = int(job.get("attempts") or 1)
+                    max_att = int(job.get("max_attempts") or 3)
+                    if retryable and attempts < max_att:
+                        delay = min(3600.0, backoff_base * (2 ** max(0, attempts - 1)))
+                        job["status"] = "pending"
+                        job["next_attempt"] = now + delay
+                        final_status = "pending"
+                        kept.append(job)
+                    else:
+                        job["status"] = "failed"
+                        jobs["failed"].append(job)
+                else:
+                    kept.append(job)
+            jobs["pending"] = kept
+            jobs["failed"] = jobs["failed"][-self.max_history:]
+            return final_status
+
+        return str(self.state.update(_fail))
+
+    def summary(self) -> Dict[str, int]:
+        jobs = self.state.get("jobs") or {}
+        pending = [j for j in (jobs.get("pending") or []) if isinstance(j, dict)]
+        return {
+            "pending": sum(1 for j in pending if j.get("status") == "pending"),
+            "running": sum(1 for j in pending if j.get("status") == "running"),
+            "completed": len(jobs.get("completed") or []),
+            "failed": len(jobs.get("failed") or []),
+        }
+
+
+MAX_QUEUE_HISTORY = 100
+
+
+class ContentQueue:
+    """Persistent content queue stored in state.json['queue'] (vNext.2)."""
+
+    def __init__(self, state: State, max_history: int = MAX_QUEUE_HISTORY) -> None:
+        self.state = state
+        self.max_history = max(20, int(max_history))
+
+    def recover_stale_items(self) -> int:
+        """Reset items left in 'processing' after a crash back to 'pending' or 'partially_delivered'."""
+        now = time.time()
+
+        def _rec(data: Dict[str, object]) -> int:
+            _default_state_sections(data)
+            q = data["queue"]
+            recovered = 0
+            for item in list(q["processing"]):
+                if not isinstance(item, dict):
+                    continue
+                recovered += 1
+                item["updated_at"] = now
+                deliv = item.get("delivery") or {}
+                if deliv.get("preview") or deliv.get("document"):
+                    item["status"] = "partially_delivered"
+                else:
+                    item["status"] = "pending"
+                item["next_attempt"] = now
+                q["pending"].append(item)
+            q["processing"] = []
+            q["completed"] = q["completed"][-self.max_history:]
+            q["failed"] = q["failed"][-self.max_history:]
+            return recovered
+
+        cnt = int(self.state.update(_rec))
+        if cnt:
+            log(f"[INFO] recovered {cnt} interrupted queue item(s) from previous run")
+        return cnt
+
+    def enqueue(
+        self,
+        source: str,
+        post: dict,
+        char_tag: str,
+        label: str,
+        kind: str = "wallpaper",
+        wp_kind: str = "",
+        mode: str = "photo",
+        priority: int = 0,
+        max_attempts: int = 3,
+        slot_time: str = "",
+        slot_date: str = "",
+        slot_requested: int = 0,
+    ) -> dict:
+        pid = int(post.get("id") or 0)
+        item_id = f"{source}_{kind}_{pid}"
+        now = time.time()
+        # Keep only the minimal fields needed to re-download & deliver after a restart
+        slim_post = {
+            "id": pid,
+            "md5": str(post.get("md5") or ""),
+            "file_ext": str(post.get("file_ext") or ""),
+            "file_size": int(post.get("file_size") or 0),
+            "file_url": str(post.get("file_url") or ""),
+            "large_file_url": str(post.get("large_file_url") or ""),
+            "image_width": int(post.get("image_width") or 0),
+            "image_height": int(post.get("image_height") or 0),
+            "rating": str(post.get("rating") or ""),
+            "score": int(post.get("score") or 0),
+            "tag_string_artist": str(post.get("tag_string_artist") or ""),
+            "tag_string_copyright": str(post.get("tag_string_copyright") or ""),
+        }
+        record = {
+            "id": item_id,
+            "source": source,
+            "post_id": pid,
+            "md5": slim_post["md5"],
+            "char_tag": char_tag,
+            "label": label,
+            "kind": kind,
+            "wp_kind": wp_kind,
+            "mode": mode,
+            "status": "pending",
+            "priority": int(priority),
+            "attempts": 0,
+            "max_attempts": max(1, int(max_attempts)),
+            "next_attempt": now,
+            "created_at": now,
+            "updated_at": now,
+            "last_error": "",
+            "post": slim_post,
+            "delivery": {"preview": False, "document": False},
+            "slot_time": str(slot_time or ""),
+            "slot_date": str(slot_date or ""),
+            "slot_requested": int(slot_requested or 0),
+        }
+
+        def _add(data: Dict[str, object]) -> dict:
+            _default_state_sections(data)
+            q = data["queue"]
+            for bucket in ("pending", "processing"):
+                for existing in q[bucket]:
+                    if isinstance(existing, dict) and existing.get("id") == item_id:
+                        return existing
+            q["pending"].append(record)
+            return record
+
+        return dict(self.state.update(_add))
+
+    @staticmethod
+    def _normalize_item(it: object) -> Optional[dict]:
+        """Validate & normalize an individual queue record; return None if malformed (R4-07)."""
+        if not isinstance(it, dict):
+            return None
+        if not str(it.get("id") or "").strip():
+            return None
+        post = it.get("post")
+        if not isinstance(post, dict):
+            return None
+        try:
+            int(post.get("id") or 0)
+            it["priority"] = int(it.get("priority") or 0)
+            it["attempts"] = int(it.get("attempts") or 0)
+            it["max_attempts"] = max(1, int(it.get("max_attempts") or 3))
+            it["next_attempt"] = float(it.get("next_attempt") or 0.0)
+            it["created_at"] = float(it.get("created_at") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        deliv = it.get("delivery")
+        if not isinstance(deliv, dict):
+            it["delivery"] = {"preview": False, "document": False}
+        else:
+            it["delivery"] = {
+                "preview": bool(deliv.get("preview")),
+                "document": bool(deliv.get("document")),
+            }
+        return it
+
+    def claim(self, item_id: str) -> Optional[dict]:
+        """Atomically claim a specific pending/partially_delivered item by exact ID (R4-02)."""
+        now = time.time()
+
+        def _claim_id(data: Dict[str, object]) -> Optional[dict]:
+            _default_state_sections(data)
+            q = data["queue"]
+            kept: List[dict] = []
+            claimed_item: Optional[dict] = None
+            for raw in list(q["pending"]):
+                it = self._normalize_item(raw)
+                if it is None:
+                    log("[WARN] quarantining malformed queue item in queue.pending")
+                    q["failed"].append({"raw": repr(raw)[:200], "status": "failed", "last_error": "malformed record quarantined", "updated_at": now})
+                    continue
+                if (
+                    claimed_item is None
+                    and it.get("id") == item_id
+                    and it.get("status") in ("pending", "partially_delivered")
+                    and float(it.get("next_attempt") or 0) <= now
+                ):
+                    it["status"] = "processing"
+                    it["attempts"] = int(it.get("attempts") or 0) + 1
+                    it["updated_at"] = now
+                    q["processing"].append(it)
+                    claimed_item = copy.deepcopy(it)
+                else:
+                    kept.append(it)
+            q["pending"] = kept
+            q["failed"] = q["failed"][-self.max_history:]
+            return claimed_item
+
+        return self.state.update(_claim_id)
+
+    def claim_next(self, kind: str = "", wp_kind: str = "") -> Optional[dict]:
+        now = time.time()
+
+        def _claim(data: Dict[str, object]) -> Optional[dict]:
+            _default_state_sections(data)
+            q = data["queue"]
+            valid_pending: List[dict] = []
+            for raw in list(q["pending"]):
+                it = self._normalize_item(raw)
+                if it is None:
+                    log("[WARN] quarantining malformed queue item in queue.pending")
+                    q["failed"].append({"raw": repr(raw)[:200], "status": "failed", "last_error": "malformed record quarantined", "updated_at": now})
+                else:
+                    valid_pending.append(it)
+            q["pending"] = valid_pending
+            q["failed"] = q["failed"][-self.max_history:]
+            candidates = [
+                (idx, it)
+                for idx, it in enumerate(q["pending"])
+                if it.get("status") in ("pending", "partially_delivered")
+                and (not kind or it.get("kind") == kind)
+                and (not wp_kind or it.get("wp_kind") == wp_kind)
+                and float(it.get("next_attempt") or 0) <= now
+            ]
+            if not candidates:
+                return None
+            candidates.sort(
+                key=lambda pair: (
+                    0 if pair[1].get("status") == "partially_delivered" else 1,
+                    -int(pair[1].get("priority") or 0),
+                    float(pair[1].get("created_at") or 0),
+                )
+            )
+            idx, item = candidates[0]
+            q["pending"].pop(idx)
+            item["status"] = "processing"
+            item["attempts"] = int(item.get("attempts") or 0) + 1
+            item["updated_at"] = now
+            q["processing"].append(item)
+            return copy.deepcopy(item)
+
+        return self.state.update(_claim)
+
+    def mark_stage(self, item_id: str, stage: str, value: bool = True) -> None:
+        """Persist preview or document delivery stage immediately so retries never resend it."""
+        now = time.time()
+
+        def _upd(data: Dict[str, object]) -> None:
+            _default_state_sections(data)
+            q = data["queue"]
+            for bucket in ("processing", "pending"):
+                for item in q[bucket]:
+                    if isinstance(item, dict) and item.get("id") == item_id:
+                        deliv = item.setdefault("delivery", {"preview": False, "document": False})
+                        deliv[stage] = bool(value)
+                        item["updated_at"] = now
+                        return
+
+        self.state.update(_upd)
+
+    def complete(self, item_id: str) -> None:
+        now = time.time()
+
+        def _done(data: Dict[str, object]) -> None:
+            _default_state_sections(data)
+            q = data["queue"]
+            for bucket in ("processing", "pending"):
+                kept: List[dict] = []
+                for item in q[bucket]:
+                    if isinstance(item, dict) and item.get("id") == item_id:
+                        item["status"] = "completed"
+                        item["updated_at"] = now
+                        q["completed"].append(item)
+                    else:
+                        kept.append(item)
+                q[bucket] = kept
+            q["completed"] = q["completed"][-self.max_history:]
+
+        self.state.update(_done)
+
+    def fail(self, item_id: str, error: str, retryable: bool = True,
+             backoff_base: float = 60.0, retry_after: Optional[float] = None) -> str:
+        now = time.time()
+
+        def _fail(data: Dict[str, object]) -> str:
+            _default_state_sections(data)
+            q = data["queue"]
+            result = "failed"
+            to_retry: List[dict] = []
+            to_fail: List[dict] = []
+            for bucket in ("processing", "pending"):
+                kept: List[dict] = []
+                for item in list(q[bucket]):
+                    if isinstance(item, dict) and item.get("id") == item_id:
+                        item["last_error"] = str(error)[:400]
+                        item["updated_at"] = now
+                        deliv = item.get("delivery") or {}
+                        attempts = int(item.get("attempts") or 1)
+                        max_att = int(item.get("max_attempts") or 3)
+                        if retryable and attempts < max_att:
+                            delay = retry_after if retry_after is not None else min(3600.0, backoff_base * (2 ** max(0, attempts - 1)))
+                            item["status"] = "partially_delivered" if (deliv.get("preview") or deliv.get("document")) else "pending"
+                            item["next_attempt"] = now + max(0.0, delay)
+                            to_retry.append(item)
+                            result = str(item["status"])
+                        else:
+                            item["status"] = "failed"
+                            to_fail.append(item)
+                    else:
+                        kept.append(item)
+                q[bucket] = kept
+            if to_retry:
+                q["pending"].extend(to_retry)
+            if to_fail:
+                q["failed"].extend(to_fail)
+            q["failed"] = q["failed"][-self.max_history:]
+            return result
+
+        return str(self.state.update(_fail))
+
+    def mark_uncertain(self, item_id: str, error: str) -> None:
+        """Quarantine an ambiguously written item as uncertain_delivery so auto-retry never duplicates it (R6-01)."""
+        now = time.time()
+
+        def _unc(data: Dict[str, object]) -> None:
+            _default_state_sections(data)
+            q = data["queue"]
+            for bucket in ("processing", "pending"):
+                kept: List[dict] = []
+                for item in list(q[bucket]):
+                    if isinstance(item, dict) and item.get("id") == item_id:
+                        item["status"] = "uncertain_delivery"
+                        item["last_error"] = f"uncertain_delivery: {str(error)[:360]}"
+                        item["updated_at"] = now
+                        q["failed"].append(item)
+                    else:
+                        kept.append(item)
+                q[bucket] = kept
+            q["failed"] = q["failed"][-self.max_history:]
+
+        self.state.update(_unc)
+
+    def uncertain_post_keys(self) -> Tuple[Set[int], Set[str]]:
+        """Return (post_ids, md5s) currently quarantined in uncertain_delivery so discovery skips them."""
+        pids: Set[int] = set()
+        md5s: Set[str] = set()
+        q = self.state.get("queue")
+        if isinstance(q, dict):
+            for item in (q.get("failed") or []):
+                if not isinstance(item, dict) or item.get("status") != "uncertain_delivery":
+                    continue
+                post_d = item.get("post") if isinstance(item.get("post"), dict) else {}
+                raw_pid = item.get("post_id") if item.get("post_id") is not None else post_d.get("id")
+                if raw_pid is not None and not isinstance(raw_pid, bool):
+                    try:
+                        pid = int(raw_pid)
+                        if pid:
+                            pids.add(pid)
+                    except (TypeError, ValueError):
+                        pass
+                raw_md5 = item.get("md5") if item.get("md5") is not None else post_d.get("md5")
+                m = str(raw_md5 or "").strip().lower()
+                if m:
+                    md5s.add(m)
+        aps = self.state.get("approvals")
+        if isinstance(aps, dict):
+            for rec in aps.values():
+                if not isinstance(rec, dict) or rec.get("status") != "uncertain_delivery":
+                    continue
+                post_d = rec.get("post") if isinstance(rec.get("post"), dict) else {}
+                try:
+                    pid = int(post_d.get("id") or 0)
+                    if pid:
+                        pids.add(pid)
+                except (TypeError, ValueError):
+                    pass
+                m = str(post_d.get("md5") or "").strip().lower()
+                if m:
+                    md5s.add(m)
+        return pids, md5s
+
+    def retry_failed(self, include_uncertain: bool = False) -> int:
+        """Move failed items back to pending; skips uncertain_delivery by default to avoid duplicates (R6-01)."""
+        now = time.time()
+
+        def _ret(data: Dict[str, object]) -> int:
+            _default_state_sections(data)
+            q = data["queue"]
+            count = 0
+            still_failed: List[dict] = []
+            for item in list(q["failed"]):
+                if not isinstance(item, dict):
+                    continue
+                if item.get("status") == "uncertain_delivery" and not include_uncertain:
+                    still_failed.append(item)
+                    continue
+                if item.get("last_error") == "malformed record quarantined":
+                    still_failed.append(item)
+                    continue
+                item["status"] = "partially_delivered" if (item.get("delivery") or {}).get("preview") or (item.get("delivery") or {}).get("document") else "pending"
+                item["attempts"] = 0
+                item["next_attempt"] = now
+                item["updated_at"] = now
+                q["pending"].append(item)
+                count += 1
+            q["failed"] = still_failed
+            return count
+
+        return int(self.state.update(_ret))
+
+    def clear_pending(self) -> int:
+        def _clr(data: Dict[str, object]) -> int:
+            _default_state_sections(data)
+            q = data["queue"]
+            cnt = len(q["pending"])
+            q["pending"] = []
+            return cnt
+
+        return int(self.state.update(_clr))
+
+    def summary(self) -> Dict[str, int]:
+        q = self.state.get("queue") or {}
+        pending = [it for it in (q.get("pending") or []) if isinstance(it, dict)]
+        return {
+            "pending": sum(1 for it in pending if it.get("status") == "pending"),
+            "partial": sum(1 for it in pending if it.get("status") == "partially_delivered"),
+            "processing": len(q.get("processing") or []),
+            "completed": len(q.get("completed") or []),
+            "failed": len(q.get("failed") or []),
+        }
+
+
+class DeliveryEngine:
+    """Shared delivery engine that resumes incomplete preview/document stages without duplicates (vNext.2)."""
+
+    def __init__(self, cfg: Config, hist: History, queue_mgr: ContentQueue) -> None:
+        self.cfg = cfg
+        self.hist = hist
+        self.queue = queue_mgr
+
+    def deliver_wallpaper_item(self, item: dict, tmp_root: Path) -> bool:
+        """Deliver missing preview and/or document stages for a queued wallpaper item."""
+        post = item["post"]
+        wp_kind = str(item.get("wp_kind") or self.cfg.wp_type)
+        mode = str(item.get("mode") or self.cfg.wp_send)
+        need_preview = (mode == "both") and not bool((item.get("delivery") or {}).get("preview"))
+        need_doc = not bool((item.get("delivery") or {}).get("document"))
+        if not need_preview and not need_doc:
+            self.queue.complete(item["id"])
+            return True
+
+        variant = wallpaper_variant(self.cfg, post, wp_kind)
+        if not variant:
+            self.queue.fail(item["id"], "no suitable wallpaper variant", retryable=False)
+            return False
+        url, ext = variant
+        picked = Picked(post, str(item["label"]), tmp_root / f"{int(post['id'])}.{ext}", ext, str(item["char_tag"]))
+
+        if need_doc:
+            try:
+                download_file(self.cfg, url, picked.path, self.cfg.wp_max_bytes)
+            except TooBig as exc:
+                self.queue.fail(item["id"], f"too large ({exc})", retryable=False)
+                return False
+            except Exception as exc:
+                self.queue.fail(item["id"], f"download failed: {exc}", retryable=True)
+                return False
+
+        preview_path: Optional[Path] = None
+        if need_preview:
+            preview_path = _wallpaper_preview(self.cfg, post, url, picked.path, tmp_root)
+            if preview_path is None:
+                self.queue.fail(item["id"], "no usable preview photo", retryable=False)
+                return False
+
+        title = "🖼 " + ("PC" if wp_kind == "pc" else "Mobile") + " wallpaper"
+        reply_to: Optional[int] = None
+        if need_preview and preview_path is not None:
+            p_ext = preview_path.suffix.lstrip(".")
+            p_name = wallpaper_filename(picked, wp_kind, 1, 1, p_ext)
+            cap = make_caption(self.cfg, [picked], title) + "\n⬇️ original below"
+            p_ok, reply_to = _send_files(self.cfg, "photo", [(preview_path, p_name)], cap)
+            if not any(p_ok):
+                self.queue.fail(item["id"], "preview photo delivery failed", retryable=True)
+                return False
+            self.queue.mark_stage(item["id"], "preview", True)
+
+        if need_doc:
+            d_name = wallpaper_filename(picked, wp_kind, 1, 1, ext)
+            d_cap = (
+                "📎 " + html.escape(pretty_name(picked.char_tag)) + " · original file"
+                if mode == "both"
+                else make_caption(self.cfg, [picked], title)
+            )
+            d_ok, _ = _send_files(self.cfg, "document", [(picked.path, d_name)], d_cap, reply_to)
+            if not any(d_ok):
+                self.queue.fail(item["id"], "original document delivery failed", retryable=True)
+                return False
+            self.queue.mark_stage(item["id"], "document", True)
+
+        self.hist.add(picked.pid, picked.md5)
+        self.queue.complete(item["id"])
+        return True
+
+    def deliver_post_item(self, item: dict, tmp_root: Path, picked: Optional[Picked] = None, headline: str = "") -> dict:
+        """Deliver a queued normal or approved post with structured per-item outcome & stage tracking (R5-02, R5-04)."""
+        post = item["post"]
+        mode = str(item.get("mode") or self.cfg.send_as or "photo")
+        kind = "photo" if mode == "photo" else "document"
+        if bool((item.get("delivery") or {}).get("document")):
+            self.queue.complete(item["id"])
+            return {"ok": True, "retryable": False, "stages": ["document"], "error": ""}
+        if picked is None:
+            variant = choose_variant(self.cfg, post) or (
+                str(post.get("large_file_url") or post.get("file_url") or ""),
+                str(post.get("file_ext") or "jpg"),
+            )
+            url, ext = variant
+            if not url:
+                self.queue.fail(item["id"], "no suitable media url", retryable=False)
+                return {"ok": False, "retryable": False, "stages": [], "error": "no suitable media url"}
+            dest = tmp_root / f"{int(post.get('id') or 0)}.{ext}"
+            try:
+                if not dest.exists():
+                    download_file(self.cfg, url, dest, self.cfg.max_bytes)
+            except TooBig as exc:
+                self.queue.fail(item["id"], f"too large ({exc})", retryable=False)
+                return {"ok": False, "retryable": False, "stages": [], "error": str(exc)}
+            except Exception as exc:
+                self.queue.fail(item["id"], f"download failed: {exc}", retryable=True)
+                return {"ok": False, "retryable": True, "stages": [], "error": str(exc)}
+            picked = Picked(post, str(item["label"]), dest, ext, str(item["char_tag"]))
+        try:
+            tg_call(self.cfg, "send" + kind.capitalize(), {
+                "chat_id": self.cfg.chat_id,
+                "caption": make_caption(self.cfg, [picked], headline=headline),
+                "parse_mode": "HTML",
+            }, [(kind, f"{picked.pid}.{picked.ext}", picked.path)])
+            self.hist.add(picked.pid, picked.md5)
+            self.queue.mark_stage(item["id"], "document", True)
+            self.queue.complete(item["id"])
+            return {"ok": True, "retryable": False, "stages": ["document"], "error": ""}
+        except TelegramError as exc:
+            if exc.ambiguous:
+                log(f"[WARN] post {picked.pid} write outcome ambiguous ({exc.desc}); marking uncertain_delivery to prevent duplicate")
+                self.queue.mark_uncertain(item["id"], exc.desc)
+                return {"ok": False, "retryable": False, "uncertain": True, "stages": [], "error": exc.desc}
+            perm = _is_permanent_media_error(exc) or exc.code == 403
+            if _is_permanent_media_error(exc):
+                self.hist.add(picked.pid, picked.md5)
+            self.queue.fail(item["id"], exc.desc, retryable=not perm, retry_after=getattr(exc, "retry_after", None))
+            return {"ok": False, "retryable": not perm, "stages": [], "error": exc.desc}
+        except Exception as exc:
+            self.queue.fail(item["id"], str(exc), retryable=True)
+            return {"ok": False, "retryable": True, "stages": [], "error": str(exc)}
+
+    def deliver_post_batch(self, pairs: List[Tuple[Picked, dict]], tmp_root: Path, headline: str = "") -> int:
+        """Deliver 1..N claimed post queue items through DeliveryEngine with 10-item album chunking,
+        uncertain_delivery quarantine on ambiguous writes, and per-item fallback (R5-02, R6-01, R6-04)."""
+        if not pairs:
+            return 0
+        total_sent = 0
+        for start in range(0, len(pairs), 10):
+            chunk = pairs[start:start + 10]
+            if len(chunk) == 1:
+                it, q_item = chunk[0]
+                if self.deliver_post_item(q_item, tmp_root, picked=it, headline=headline).get("ok"):
+                    total_sent += 1
+                continue
+            kind = "photo" if self.cfg.send_as == "photo" else "document"
+            items = [it for it, _ in chunk]
+            media, files = [], []
+            for i, it in enumerate(items):
+                entry = {"type": kind, "media": f"attach://f{i}"}
+                if i == 0:
+                    entry["caption"] = make_caption(self.cfg, items, headline=headline)
+                    entry["parse_mode"] = "HTML"
+                media.append(entry)
+                files.append((f"f{i}", f"{it.pid}.{it.ext}", it.path))
+            try:
+                tg_call(self.cfg, "sendMediaGroup", {"chat_id": self.cfg.chat_id, "media": json.dumps(media)}, files)
+                self.hist.add_many([(it.pid, it.md5) for it in items])
+                for _, q_item in chunk:
+                    self.queue.mark_stage(q_item["id"], "document", True)
+                    self.queue.complete(q_item["id"])
+                total_sent += len(chunk)
+                continue
+            except TelegramError as exc:
+                if exc.ambiguous:
+                    log(f"[WARN] album write outcome ambiguous ({exc.desc}); marking uncertain_delivery to prevent duplicates")
+                    for _, q_item in chunk:
+                        self.queue.mark_uncertain(q_item["id"], exc.desc)
+                    continue
+                if exc.code == 403:
+                    log(f"[WARN] album send forbidden ({exc.desc}); marking failed without fallback")
+                    for _, q_item in chunk:
+                        self.queue.fail(q_item["id"], exc.desc, retryable=False)
+                    continue
+                log(f"[WARN] album rejected ({exc.desc}); delivering individually via DeliveryEngine")
+            for it, q_item in chunk:
+                if self.deliver_post_item(q_item, tmp_root, picked=it, headline=headline).get("ok"):
+                    total_sent += 1
+        return total_sent
+
+    def deliver_item(self, item: dict, tmp_root: Path) -> bool:
+        """Dispatch a queued item by kind ('wallpaper' vs 'post'/'approved_post') (R3-05)."""
+        if str(item.get("kind") or "") == "wallpaper":
+            return self.deliver_wallpaper_item(item, tmp_root)
+        return bool(self.deliver_post_item(item, tmp_root).get("ok"))
 
 
 # --------------------------------------------------------------------------------------
@@ -839,6 +2112,9 @@ def get_characters(cfg: Config) -> Dict[str, dict]:
         log(f"[INFO] skipped {len(dropped)} tag(s) with no/too few posts: {', '.join(dropped[:12])}"
             f"{' ...' if len(dropped) > 12 else ''}")
     if not chars:
+        if cfg.only_chars:
+            log(f"[WARN] none of CHARACTERS ({', '.join(cfg.only_chars)}) met MIN_POSTS={cfg.min_posts}; skipping fallback")
+            return {}
         return _fallback_groups()
 
     # Gender from how the character's posts are tagged (1girl vs 1boy), using its biggest tag.
@@ -877,14 +2153,13 @@ def pick_run_gender(cfg: Config, chars: Dict[str, dict], state: Optional[State] 
     if cfg.gender == "any":
         return "any"
     counts = {g: sum(1 for v in chars.values() if v["gender"] == g) for g in ("female", "male")}
+    if cfg.gender in ("female", "male"):
+        if counts[cfg.gender] < cfg.count:
+            log(f"[WARN] GENDER={cfg.gender} only has {counts[cfg.gender]} character(s) (< {cfg.count}); keeping {cfg.gender} only")
+        return cfg.gender
     enough = [g for g in ("female", "male") if counts[g] >= cfg.count]
     if not enough:
         return "any"
-    if cfg.gender in ("female", "male"):
-        if cfg.gender not in enough:
-            log(f"[WARN] GENDER={cfg.gender} only has {counts[cfg.gender]} character(s) (< {cfg.count}); falling back to 'any'")
-            return "any"
-        return cfg.gender
 
     if len(enough) == 1:
         only = enough[0]
@@ -918,6 +2193,151 @@ def pretty_name(tag: str) -> str:
 
 
 # --------------------------------------------------------------------------------------
+# Tag Profiles & Smarter Discovery (vNext.3)
+# --------------------------------------------------------------------------------------
+
+DEFAULT_PROFILES: Dict[str, dict] = {
+    "genshin": {
+        "description": "Default Genshin Impact character art (uses .env / live settings)",
+        "mode": "characters",
+    },
+    "characters": {
+        "description": "Solo portrait character art (score >= 15, portrait aspect)",
+        "mode": "characters",
+        "require": ["solo"],
+        "min_score": 15,
+        "min_aspect": 0.55,
+        "max_aspect": 0.95,
+    },
+    "landscapes": {
+        "description": "Scenery & backgrounds (wide aspect, no solo characters)",
+        "mode": "tags",
+        "search_tags": ["genshin_impact scenery"],
+        "require": [],
+        "exclude": ["1girl", "1boy", "comic", "4koma", "3koma", "2koma", "ai-generated", "ai-assisted"],
+        "min_aspect": 1.30,
+        "max_aspect": 2.40,
+        "min_w": 1600,
+        "min_score": 10,
+    },
+    "highres": {
+        "description": "High-resolution showcase art (>= 1920px, score >= 25)",
+        "mode": "characters",
+        "require": ["highres"],
+        "min_w": 1920,
+        "min_score": 25,
+    },
+}
+
+
+def get_profiles(state: Optional[State] = None) -> Dict[str, dict]:
+    """Merge built-in DEFAULT_PROFILES with any user-defined profiles in state.json."""
+    out = {k: copy.deepcopy(v) for k, v in DEFAULT_PROFILES.items()}
+    if state is not None:
+        custom = state.get("profiles")
+        if isinstance(custom, dict):
+            for name, pdef in custom.items():
+                if isinstance(pdef, dict):
+                    out[str(name).strip().lower()] = copy.deepcopy(pdef)
+    return out
+
+
+def get_active_profile(cfg: Config, state: Optional[State] = None) -> Tuple[str, dict]:
+    profiles = get_profiles(state)
+    name = (cfg.active_profile or "genshin").strip().lower()
+    if name in profiles:
+        return name, profiles[name]
+    return "genshin", profiles["genshin"]
+
+
+def _validate_str_list(val: object, field: str, default: Iterable[str]) -> List[str]:
+    """Validate that a profile collection field is a list/tuple/set of strings (never a bare str) (R3-08)."""
+    if val is None:
+        return [str(x).strip().lower() for x in default if str(x).strip()]
+    if isinstance(val, (str, bytes)) or not isinstance(val, (list, tuple, set)):
+        raise ValueError(f"profile field '{field}' must be a list of strings, got {type(val).__name__}")
+    out: List[str] = []
+    for item in val:
+        if not isinstance(item, str):
+            raise ValueError(f"profile field '{field}' contains non-string entry {item!r}")
+        s = item.strip().lower()
+        if s:
+            out.append(s)
+    return out
+
+
+def _safe_profile_int(val: object, default: int, lo: int, hi: int, field: str) -> int:
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+        raise ValueError(f"profile field '{field}' must be numeric")
+    try:
+        n = int(val)
+    except ValueError as exc:
+        raise ValueError(f"profile field '{field}' must be an integer") from exc
+    return max(lo, min(hi, n))
+
+
+def _safe_profile_float(val: object, default: float, lo: float, hi: float, field: str) -> float:
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+        raise ValueError(f"profile field '{field}' must be numeric")
+    try:
+        v = float(val)
+    except ValueError as exc:
+        raise ValueError(f"profile field '{field}' must be a float") from exc
+    if not math.isfinite(v):
+        raise ValueError(f"profile field '{field}' must be finite")
+    return max(lo, min(hi, v))
+
+
+def profile_filters(cfg: Config, profile: dict) -> dict:
+    """Resolve and validate effective filter bounds by layering a profile over Config defaults (R3-08)."""
+    if not isinstance(profile, dict):
+        raise ValueError("profile definition must be a dict")
+    req = _validate_str_list(profile.get("require"), "require", cfg.require) if "require" in profile else list(cfg.require)
+    excl = _validate_str_list(profile.get("exclude"), "exclude", cfg.exclude) if "exclude" in profile else list(cfg.exclude)
+    ratings = _validate_str_list(profile.get("ratings"), "ratings", cfg.ratings) if "ratings" in profile else list(cfg.ratings)
+    excl_art = _validate_str_list(profile.get("excluded_artists"), "excluded_artists", ()) if "excluded_artists" in profile else []
+    pref_art = _validate_str_list(profile.get("preferred_artists"), "preferred_artists", ()) if "preferred_artists" in profile else []
+    return {
+        "require": set(req),
+        "exclude": set(excl),
+        "ratings": ratings,
+        "min_score": _safe_profile_int(profile.get("min_score"), cfg.min_score, -1000, 100000, "min_score"),
+        "min_aspect": _safe_profile_float(profile.get("min_aspect"), cfg.min_aspect, 0.0, 20.0, "min_aspect"),
+        "max_aspect": _safe_profile_float(profile.get("max_aspect"), cfg.max_aspect, 0.0, 20.0, "max_aspect"),
+        "min_w": _safe_profile_int(profile.get("min_w"), 0, 0, 30000, "min_w"),
+        "min_h": _safe_profile_int(profile.get("min_h"), 0, 0, 30000, "min_h"),
+        "excluded_artists": set(excl_art),
+        "preferred_artists": set(pref_art),
+    }
+
+
+def score_post_quality(
+    post: dict,
+    cfg: Config,
+    recent_artists: Optional[Set[str]] = None,
+    preferred_artists: Optional[Set[str]] = None,
+) -> float:
+    """Lightweight quality weight combining community score, resolution, and artist diversity."""
+    base = max(int(post.get("score") or 0), 1)
+    w = int(post.get("image_width") or 0)
+    h = int(post.get("image_height") or 0)
+    mp = (w * h) / 1_000_000.0
+    res_bonus = 1.0 + min(0.5, mp * 0.1)  # gentle boost up to +50% for high-res
+    artists = {a.lower() for a in str(post.get("tag_string_artist") or "").split()}
+    artist_mult = 1.0
+    if recent_artists and (artists & recent_artists):
+        artist_mult *= 0.25  # strongly prefer a different artist in the same batch
+    if preferred_artists and (artists & preferred_artists):
+        artist_mult *= 1.5
+    power = max(0.0, cfg.score_power)
+    return max(0.01, (base ** power) * res_bonus * artist_mult)
+
+
+# --------------------------------------------------------------------------------------
 # Picking posts
 # --------------------------------------------------------------------------------------
 
@@ -935,7 +2355,7 @@ def fetch_random_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[dic
     return [r for r in rows if isinstance(r, dict)]
 
 
-def choose_variant(cfg: Config, post: dict) -> Optional[Tuple[str, str]]:
+def choose_variant(cfg: Config, post: dict, pfilters: Optional[dict] = None) -> Optional[Tuple[str, str]]:
     """Return (url, ext) of the file to send, or None if the post is unsuitable."""
     if post.get("is_deleted") or post.get("is_banned"):
         return None
@@ -946,7 +2366,13 @@ def choose_variant(cfg: Config, post: dict) -> Optional[Tuple[str, str]]:
     w, h = int(post.get("image_width") or 0), int(post.get("image_height") or 0)
     if not (orig or large) or not w or not h:
         return None
-    if not (cfg.min_aspect <= w / h <= cfg.max_aspect):
+    min_a = float(pfilters["min_aspect"]) if pfilters else cfg.min_aspect
+    max_a = float(pfilters["max_aspect"]) if pfilters else cfg.max_aspect
+    min_w = int(pfilters.get("min_w", 0)) if pfilters else 0
+    min_h = int(pfilters.get("min_h", 0)) if pfilters else 0
+    if (min_w and w < min_w) or (min_h and h < min_h):
+        return None
+    if not (min_a <= w / h <= max_a):
         return None                                       # keeps the album grid tidy
     if cfg.send_as == "photo":
         if max(w, h) / max(1, min(w, h)) > 20:
@@ -976,20 +2402,35 @@ def choose_variant(cfg: Config, post: dict) -> Optional[Tuple[str, str]]:
 
 
 def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict,
-                       own_tags: Optional[Set[str]] = None) -> bool:
+                       own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
+                       state: Optional[State] = None) -> bool:
     pid = int(post.get("id") or 0)
-    if not pid or pid in claimed or hist.seen(pid, str(post.get("md5") or "")):
+    md5 = str(post.get("md5") or "").strip().lower()
+    if not pid or pid in claimed or hist.seen(pid, md5):
         return False
-    if cfg.ratings and post.get("rating") not in cfg.ratings:
+    if state is not None:
+        unc_pids, unc_md5s = ContentQueue(state).uncertain_post_keys()
+        if pid in unc_pids or (md5 and md5 in unc_md5s):
+            return False
+    ratings = pfilters["ratings"] if pfilters else cfg.ratings
+    min_score = int(pfilters["min_score"]) if pfilters else cfg.min_score
+    req = pfilters["require"] if pfilters else cfg.require
+    excl = pfilters["exclude"] if pfilters else cfg.exclude
+    excl_artists = pfilters.get("excluded_artists") if pfilters else None
+    if ratings and post.get("rating") not in ratings:
         return False
-    if int(post.get("score") or 0) < cfg.min_score:
+    if int(post.get("score") or 0) < min_score:
         return False
+    if excl_artists:
+        artists = {a.lower() for a in str(post.get("tag_string_artist") or "").split()}
+        if artists & excl_artists:
+            return False
     tags = set(str(post.get("tag_string") or "").lower().split())
     if cfg.strict_char and own_tags:
         chars_in_post = set(str(post.get("tag_string_character") or "").lower().split())
         if not chars_in_post <= own_tags:
             return False                                  # another character is tagged in this post
-    return cfg.require <= tags and not (cfg.exclude & tags)
+    return req <= tags and not (excl & tags)
 
 
 class Picked:
@@ -1080,49 +2521,60 @@ def make_caption(cfg: Config, items: List[Picked], prefix: str = "", headline: s
 
 def send_batch(cfg: Config, hist: History, items: List[Picked], prefix: str = "", headline: str = "",
                as_kind: Optional[str] = None) -> int:
-    """Send items to Telegram as ONE album with ONE caption (falls back to one by one)."""
+    """Send items to Telegram in <=10-item albums with ONE caption per chunk (falls back to one by one)."""
     kind = as_kind or ("photo" if cfg.send_as == "photo" else "document")
     sent = 0
-    if len(items) >= 2:
-        media, files = [], []
-        for i, it in enumerate(items):
-            entry = {"type": kind, "media": f"attach://f{i}"}
-            if i == 0:                                   # Telegram shows a caption under the whole
-                entry["caption"] = make_caption(cfg, items, prefix, headline)   # album only if exactly one item has one
-                entry["parse_mode"] = "HTML"
-            media.append(entry)
-            files.append((f"f{i}", f"{it.pid}.{it.ext}", it.path))
-        try:
-            tg_call(cfg, "sendMediaGroup", {"chat_id": cfg.chat_id, "media": json.dumps(media)}, files)
-            hist.add_many([(it.pid, it.md5) for it in items])
-            return len(items)
-        except TelegramError as exc:
-            log(f"[WARN] album failed ({exc.desc}); sending one by one")
-    for it in items:
-        try:
-            tg_call(cfg, "send" + kind.capitalize(), {
-                "chat_id": cfg.chat_id, "caption": make_caption(cfg, [it], prefix, headline), "parse_mode": "HTML",
-            }, [(kind, f"{it.pid}.{it.ext}", it.path)])
-            hist.add(it.pid, it.md5)
-            sent += 1
-        except TelegramError as exc:
-            if 400 <= exc.code < 500 and exc.code != 429:
-                log(f"[WARN] post {it.pid} rejected by Telegram ({exc.desc}); won't retry it")
-                hist.add(it.pid, it.md5)            # permanently bad -> don't try again
-            else:
-                log(f"[WARN] post {it.pid} not sent: {exc}")
+    for start in range(0, len(items), 10):
+        chunk = items[start:start + 10]
+        if len(chunk) >= 2:
+            media, files = [], []
+            for i, it in enumerate(chunk):
+                entry = {"type": kind, "media": f"attach://f{i}"}
+                if i == 0:                                   # Telegram shows a caption under the whole
+                    entry["caption"] = make_caption(cfg, chunk, prefix, headline)   # album only if exactly one item has one
+                    entry["parse_mode"] = "HTML"
+                media.append(entry)
+                files.append((f"f{i}", f"{it.pid}.{it.ext}", it.path))
+            try:
+                tg_call(cfg, "sendMediaGroup", {"chat_id": cfg.chat_id, "media": json.dumps(media)}, files)
+                hist.add_many([(it.pid, it.md5) for it in chunk])
+                sent += len(chunk)
+                continue
+            except TelegramError as exc:
+                if exc.ambiguous or exc.code == 403:
+                    log(f"[WARN] album send failed ({exc.desc}); skipping one-by-one fallback to avoid duplicates/permission errors")
+                    continue
+                log(f"[WARN] album rejected ({exc.desc}); sending one by one")
+        for it in chunk:
+            try:
+                tg_call(cfg, "send" + kind.capitalize(), {
+                    "chat_id": cfg.chat_id, "caption": make_caption(cfg, [it], prefix, headline), "parse_mode": "HTML",
+                }, [(kind, f"{it.pid}.{it.ext}", it.path)])
+                hist.add(it.pid, it.md5)
+                sent += 1
+            except TelegramError as exc:
+                if _is_permanent_media_error(exc):
+                    log(f"[WARN] post {it.pid} rejected as invalid media ({exc.desc}); won't retry it")
+                    hist.add(it.pid, it.md5)
+                else:
+                    log(f"[WARN] post {it.pid} not sent ({exc.desc}); keeping eligible for retry")
     return sent
 
 
-def order_posts(cfg: Config, posts: List[dict]) -> List[dict]:
-    """Random order, biased towards higher scores (weighted shuffle; SCORE_WEIGHT=0 -> uniform)."""
+def order_posts(
+    cfg: Config,
+    posts: List[dict],
+    recent_artists: Optional[Set[str]] = None,
+    preferred_artists: Optional[Set[str]] = None,
+) -> List[dict]:
+    """Random order biased towards quality score + artist diversity (SCORE_WEIGHT=0 -> uniform)."""
     posts = list(posts)
-    if cfg.score_power <= 0:
+    if cfg.score_power <= 0 and not recent_artists and not preferred_artists:
         random.shuffle(posts)
         return posts
 
     def key(p: dict) -> float:
-        w = max(int(p.get("score") or 0), 1) ** cfg.score_power
+        w = score_post_quality(p, cfg, recent_artists=recent_artists, preferred_artists=preferred_artists)
         return random.random() ** (1.0 / w)
 
     return sorted(posts, key=key, reverse=True)
@@ -1130,11 +2582,14 @@ def order_posts(cfg: Config, posts: List[dict]) -> List[dict]:
 
 def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
                tmp_root: Path, label: str, tag: str = "",
-               own_tags: Optional[Set[str]] = None) -> Optional[Picked]:
-    for post in order_posts(cfg, posts):
-        if not post_is_acceptable(cfg, hist, claimed, post, own_tags):
+               own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
+               recent_artists: Optional[Set[str]] = None,
+               state: Optional[State] = None) -> Optional[Picked]:
+    pref_artists = pfilters.get("preferred_artists") if pfilters else None
+    for post in order_posts(cfg, posts, recent_artists=recent_artists, preferred_artists=pref_artists):
+        if not post_is_acceptable(cfg, hist, claimed, post, own_tags, pfilters=pfilters, state=state):
             continue
-        variant = choose_variant(cfg, post)
+        variant = choose_variant(cfg, post, pfilters=pfilters)
         if not variant:
             continue
         url, ext = variant
@@ -1153,61 +2608,101 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
     return None
 
 
-def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[State] = None) -> int:
+def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[State] = None,
+             profile_override: str = "", count_override: int = 0, slot_time: str = "") -> int:
     tmp_root = cfg.data_dir / "tmp"
     shutil.rmtree(tmp_root, ignore_errors=True)      # wipe leftovers of any crashed run
     tmp_root.mkdir(parents=True, exist_ok=True)
     picked: List[Picked] = []
     try:
-        all_chars = apply_gender_overrides(cfg, get_characters(cfg))
-        if not all_chars:
-            log("[ERROR] no characters available")
-            return 0
-        gender = pick_run_gender(cfg, all_chars, state)
-        labels = [l for l, v in all_chars.items() if gender == "any" or v["gender"] == gender]
-        random.shuffle(labels)
-        log(f"[INFO] this batch: {gender} characters ({len(labels)} to choose from)")
+        orig_prof = cfg.active_profile
+        orig_cnt = cfg.count
+        if profile_override:
+            cfg.active_profile = profile_override
+        if count_override > 0:
+            cfg.count = count_override
+        prof_name, prof = get_active_profile(cfg, state)
+        pfilters = profile_filters(cfg, prof)
         claimed: Set[int] = set()
-        used: Set[str] = set()
-        attempts = 0
-        queue = list(labels)
-        favs = resolve_favorites(cfg, all_chars, labels)
-        if favs and random.randint(1, 100) <= cfg.fav_chance:
-            hi = min(cfg.fav_max, cfg.count, len(favs))
-            k = random.randint(min(cfg.fav_min, hi), hi)
-            chosen = weighted_sample(favs, k)
-            if chosen:
-                log(f"[INFO] favorites in this batch: {', '.join(chosen)}")
-                rest = [l for l in labels if l not in favs]      # other favorites sit this batch out
-                queue = rest + chosen[::-1]                       # queue.pop() takes from the end
-        while len(picked) < cfg.count and attempts < cfg.max_attempts and not STOP.is_set():
-            if len(used) >= len(labels):
-                log("[INFO] every available character already used in this batch")
-                break
-            if not queue:
-                queue = [l for l in labels if l not in used]
-                random.shuffle(queue)
-            label = queue.pop()
-            if label in used:
-                continue                              # different character for every image
-            tags = list(all_chars[label]["tags"])
-            random.shuffle(tags)                      # a character may have several tags
-            item: Optional[Picked] = None
-            for tag in tags:
-                attempts += 1
+        recent_artists: Set[str] = set()
+
+        if prof.get("mode") == "tags":
+            search_tags = list(prof.get("search_tags") or ["genshin_impact"])
+            log(f"[INFO] this batch: profile '{prof_name}' ({len(search_tags)} tag query)")
+            for _ in range(max(4, cfg.count * 2)):
+                if len(picked) >= cfg.count or STOP.is_set():
+                    break
+                qtag = random.choice(search_tags)
                 try:
-                    posts = fetch_random_posts(cfg, tag)
+                    posts = fetch_random_posts(cfg, qtag)
                 except Exception as exc:
                     log(f"[WARN] {exc}")
                     time.sleep(2)
                     continue
-                item = _pick_from(cfg, hist, claimed, posts, tmp_root, label, tag, set(all_chars[label]["tags"]))
-                time.sleep(1)                         # be polite to Danbooru
-                if item:
+                while len(picked) < cfg.count:
+                    item = _pick_from(
+                        cfg, hist, claimed, posts, tmp_root, prof_name.title(),
+                        qtag.split()[0], pfilters=pfilters, recent_artists=recent_artists,
+                    )
+                    if not item:
+                        break
+                    recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
+                    picked.append(item)
+                time.sleep(1)
+        else:
+            all_chars = apply_gender_overrides(cfg, get_characters(cfg))
+            if not all_chars:
+                log("[ERROR] no characters available")
+                return 0
+            gender = pick_run_gender(cfg, all_chars, state)
+            labels = [l for l, v in all_chars.items() if gender == "any" or v["gender"] == gender]
+            random.shuffle(labels)
+            prof_note = f" | profile={prof_name}" if prof_name != "genshin" else ""
+            log(f"[INFO] this batch: {gender} characters ({len(labels)} to choose from){prof_note}")
+            used: Set[str] = set()
+            attempts = 0
+            queue = list(labels)
+            favs = resolve_favorites(cfg, all_chars, labels)
+            if favs and random.randint(1, 100) <= cfg.fav_chance:
+                hi = min(cfg.fav_max, cfg.count, len(favs))
+                k = random.randint(min(cfg.fav_min, hi), hi)
+                chosen = weighted_sample(favs, k)
+                if chosen:
+                    log(f"[INFO] favorites in this batch: {', '.join(chosen)}")
+                    rest = [l for l in labels if l not in favs]      # other favorites sit this batch out
+                    queue = rest + chosen[::-1]                       # queue.pop() takes from the end
+            while len(picked) < cfg.count and attempts < cfg.max_attempts and not STOP.is_set():
+                if len(used) >= len(labels):
+                    log("[INFO] every available character already used in this batch")
                     break
-            if item:
-                picked.append(item)
-                used.add(label)
+                if not queue:
+                    queue = [l for l in labels if l not in used]
+                    random.shuffle(queue)
+                label = queue.pop()
+                if label in used:
+                    continue                              # different character for every image
+                tags = list(all_chars[label]["tags"])
+                random.shuffle(tags)                      # a character may have several tags
+                item: Optional[Picked] = None
+                for tag in tags:
+                    attempts += 1
+                    try:
+                        posts = fetch_random_posts(cfg, tag)
+                    except Exception as exc:
+                        log(f"[WARN] {exc}")
+                        time.sleep(2)
+                        continue
+                    item = _pick_from(
+                        cfg, hist, claimed, posts, tmp_root, label, tag,
+                        set(all_chars[label]["tags"]), pfilters=pfilters, recent_artists=recent_artists, state=state,
+                    )
+                    time.sleep(1)                         # be polite to Danbooru
+                    if item:
+                        break
+                if item:
+                    recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
+                    picked.append(item)
+                    used.add(label)
 
         if not picked:
             log("[WARN] nothing new to send this round")
@@ -1215,10 +2710,38 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
         if dry_run:
             log(f"[DRY-RUN] would send {len(picked)} image(s); nothing sent or recorded")
             return len(picked)
+        if cfg.approval_mode == "manual" and cfg.admin_ids and state is not None:
+            n = _send_approval_previews(cfg, state, picked, slot_time=slot_time)
+            log(f"[APPROVAL] sent {n}/{len(picked)} preview(s) to admin DM for approval")
+            if n and slot_time:
+                _mark_schedule_slot(state, slot_time, kind="awaiting_approval")
+            return 0
+        if state is not None:
+            # Route ALL normal posts (single & multi) through ContentQueue + DeliveryEngine (R5-02, R5-04)
+            qm = ContentQueue(state)
+            engine = DeliveryEngine(cfg, hist, qm)
+            claimed_pairs: List[Tuple[Picked, dict]] = []
+            slot_day = local_today() if slot_time else ""
+            slot_req = int(count_override or cfg.count) if slot_time else 0
+            for it in picked:
+                q_rec = qm.enqueue(
+                    "danbooru", it.post, it.tag, it.char_tag,
+                    kind="post", mode=cfg.send_as,
+                    slot_time=slot_time, slot_date=slot_day, slot_requested=slot_req,
+                )
+                claimed_q = qm.claim(q_rec["id"])
+                if claimed_q is not None:
+                    claimed_pairs.append((it, claimed_q))
+            n = engine.deliver_post_batch(claimed_pairs, tmp_root)
+            log(f"[DONE] sent {n}/{len(claimed_pairs)} image(s) to Telegram via DeliveryEngine")
+            return n
         n = send_batch(cfg, hist, picked)
         log(f"[DONE] sent {n}/{len(picked)} image(s) to Telegram")
         return n
     finally:
+        if 'orig_prof' in locals():
+            cfg.active_profile = orig_prof
+            cfg.count = orig_cnt
         shutil.rmtree(tmp_root, ignore_errors=True)   # always free the disk
 
 
@@ -1230,31 +2753,50 @@ def local_today() -> str:
     return time.strftime("%Y-%m-%d")
 
 
-def wallpaper_slots(cfg: Config) -> List[int]:
-    """Minutes after midnight of today's drops, spread evenly from WALLPAPER_HOUR."""
+def wallpaper_offsets(cfg: Config) -> List[int]:
+    """Chronological minute offsets from WALLPAPER_HOUR (0 .. <1440), preserving wrap-around order."""
     n = cfg.wp_per_day
-    return sorted((cfg.wp_minute + i * 1440 // n) % 1440 for i in range(n)) if n > 0 else []
+    return [i * 1440 // n for i in range(n)] if n > 0 else []
 
 
-def schedule_due(state: State, key: str, slots: List[int], hour: int) -> bool:
-    """`hour` is the current time in minutes after midnight. True if the next unposted slot of today has
-    arrived. A fresh state (data/ wiped by a redeploy)
-    counts the slots already passed as done, so a redeploy never triggers an immediate extra post."""
-    today = local_today()
+def _schedule_cycle(anchor_min: int, now_ts: Optional[float] = None) -> Tuple[str, int]:
+    """Return (cycle_anchor_date, elapsed_minutes_since_anchor) handling midnight wrap cleanly."""
+    ts = time.time() if now_ts is None else now_ts
+    lt = time.localtime(ts)
+    now_min = lt.tm_hour * 60 + lt.tm_min
+    if now_min >= anchor_min:
+        return time.strftime("%Y-%m-%d", lt), now_min - anchor_min
+    prev_lt = time.localtime(ts - 86400)
+    return time.strftime("%Y-%m-%d", prev_lt), (now_min + 1440) - anchor_min
+
+
+def schedule_due(state: State, key: str, offsets: List[int], anchor_min: int,
+                 now_ts: Optional[float] = None) -> bool:
+    """True when the next unposted offset in the current anchor-day cycle has arrived."""
+    if not offsets:
+        return False
+    cycle_date, elapsed = _schedule_cycle(anchor_min, now_ts)
     rec = state.get(key)
-    if not isinstance(rec, dict):
-        rec = {"date": today, "done": sum(1 for h in slots if h <= hour)}
+    if not isinstance(rec, dict) or rec.get("v") != 2:
+        # Fresh state or legacy v1 calendar-date record: skip already-passed slots to avoid a burst
+        rec = {"v": 2, "date": cycle_date, "done": sum(1 for off in offsets if off <= elapsed)}
         state.set(key, rec)
-    elif rec.get("date") != today:
-        rec = {"date": today, "done": 0}
+    elif rec.get("date") != cycle_date:
+        rec = {"v": 2, "date": cycle_date, "done": 0}
         state.set(key, rec)
     done = int(rec.get("done", 0))
-    return done < len(slots) and hour >= slots[done]
+    return done < len(offsets) and elapsed >= offsets[done]
 
 
-def mark_slot_done(state: State, key: str) -> None:
-    rec = state.get(key) or {"date": local_today(), "done": 0}
-    state.set(key, {"date": local_today(), "done": int(rec.get("done", 0)) + 1})
+def mark_slot_done(state: State, key: str, anchor_min: int = 0, now_ts: Optional[float] = None) -> None:
+    cycle_date, _ = _schedule_cycle(anchor_min, now_ts)
+    rec = state.get(key)
+    cur_done = (
+        int(rec.get("done", 0))
+        if isinstance(rec, dict) and rec.get("v") == 2 and rec.get("date") == cycle_date
+        else 0
+    )
+    state.set(key, {"v": 2, "date": cycle_date, "done": cur_done + 1})
 
 
 def wallpaper_variant(cfg: Config, post: dict, kind: str) -> Optional[Tuple[str, str]]:
@@ -1309,42 +2851,51 @@ def _wallpaper_preview(cfg: Config, post: dict, orig_url: str, orig_path: Path,
 
 def _send_files(cfg: Config, kind: str, files: List[Tuple[Path, str]], caption: str,
                 reply_to: Optional[int] = None) -> Tuple[List[bool], Optional[int]]:
-    """Send files (path, filename) as ONE album (single message if only one); caption under the album.
-    Falls back to one message each if the album is refused. Returns (delivered flags, first message id)."""
+    """Send files (path, filename) in <=10-item albums (single message for 1-item chunks); caption on first item.
+    Falls back to one message each if an album is refused. Returns (delivered flags, first message id)."""
     base = {"chat_id": cfg.chat_id}
     if reply_to:
         base["reply_parameters"] = json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})
-    if len(files) >= 2:
-        media, up = [], []
-        for i, (path, fname) in enumerate(files):
-            entry = {"type": kind, "media": f"attach://f{i}"}
-            if i == 0:
-                entry["caption"] = caption
-                entry["parse_mode"] = "HTML"
-            media.append(entry)
-            up.append((f"f{i}", fname, path))
-        try:
-            res = tg_call(cfg, "sendMediaGroup", {**base, "media": json.dumps(media)}, up)
-            mid = int(res[0]["message_id"]) if isinstance(res, list) and res else None
-            return [True] * len(files), mid
-        except TelegramError as exc:
-            log(f"[WARN] {kind} album failed ({exc.desc}); sending one by one")
-    flags: List[bool] = []
+    all_flags: List[bool] = []
     first: Optional[int] = None
-    for i, (path, fname) in enumerate(files):
-        fields = dict(base)
-        if i == 0:
-            fields["caption"] = caption
-            fields["parse_mode"] = "HTML"
-        try:
-            res = tg_call(cfg, "send" + kind.capitalize(), fields, [(kind, fname, path)])
-            flags.append(True)
-            if first is None and isinstance(res, dict) and res.get("message_id"):
-                first = int(res["message_id"])
-        except TelegramError as exc:
-            log(f"[WARN] {fname} not sent: {exc}")
-            flags.append(False)
-    return flags, first
+    for start in range(0, len(files), 10):
+        chunk = files[start:start + 10]
+        if len(chunk) >= 2:
+            media, up = [], []
+            for i, (path, fname) in enumerate(chunk):
+                entry = {"type": kind, "media": f"attach://f{i}"}
+                if start == 0 and i == 0:
+                    entry["caption"] = caption
+                    entry["parse_mode"] = "HTML"
+                media.append(entry)
+                up.append((f"f{i}", fname, path))
+            try:
+                res = tg_call(cfg, "sendMediaGroup", {**base, "media": json.dumps(media)}, up)
+                mid = int(res[0]["message_id"]) if isinstance(res, list) and res else None
+                if first is None and mid is not None:
+                    first = mid
+                all_flags.extend([True] * len(chunk))
+                continue
+            except TelegramError as exc:
+                if exc.ambiguous or exc.code == 403:
+                    log(f"[WARN] {kind} album failed ({exc.desc}); skipping one-by-one fallback")
+                    all_flags.extend([False] * len(chunk))
+                    continue
+                log(f"[WARN] {kind} album rejected ({exc.desc}); sending one by one")
+        for i, (path, fname) in enumerate(chunk):
+            fields = dict(base)
+            if start == 0 and i == 0:
+                fields["caption"] = caption
+                fields["parse_mode"] = "HTML"
+            try:
+                res = tg_call(cfg, "send" + kind.capitalize(), fields, [(kind, fname, path)])
+                all_flags.append(True)
+                if first is None and isinstance(res, dict) and res.get("message_id"):
+                    first = int(res["message_id"])
+            except TelegramError as exc:
+                log(f"[WARN] {fname} not sent: {exc}")
+                all_flags.append(False)
+    return all_flags, first
 
 
 def send_wallpapers(cfg: Config, hist: History, items: List[Picked], kind: str) -> int:
@@ -1371,25 +2922,42 @@ def send_wallpapers(cfg: Config, hist: History, items: List[Picked], kind: str) 
     else:
         dcaption = make_caption(cfg, items, title)
     doc_ok, _ = _send_files(cfg, "document", docs, dcaption, reply_to)
-    delivered = [a or b for a, b in zip(photo_ok, doc_ok)]
+    delivered = [(a and b) if both else b for a, b in zip(photo_ok, doc_ok)]
     hist.add_many([(it.pid, it.md5) for it, ok in zip(items, delivered) if ok])
     return sum(delivered)
 
 
 def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
-                  dry_run: bool = False) -> int:
+                  dry_run: bool = False, count_override: Optional[int] = None,
+                  state: Optional[State] = None) -> int:
+    target_count = max(1, int(count_override)) if count_override is not None else cfg.wp_count
     tmp_root = cfg.data_dir / "tmp_wp"
     shutil.rmtree(tmp_root, ignore_errors=True)
     tmp_root.mkdir(parents=True, exist_ok=True)
     picked: List[Picked] = []
+    resumed_sent = 0
     try:
+        # Resume any partially delivered queued wallpapers first without resending completed halves
+        if state is not None and not dry_run:
+            qm = ContentQueue(state)
+            engine = DeliveryEngine(cfg, hist, qm)
+            while resumed_sent < target_count and not STOP.is_set():
+                q_item = qm.claim_next(kind="wallpaper", wp_kind=kind)
+                if not q_item:
+                    break
+                if engine.deliver_wallpaper_item(q_item, tmp_root):
+                    resumed_sent += 1
+                    log(f"[WALLPAPER] resumed queued post {q_item['post_id']} cleanly")
+            if resumed_sent >= target_count:
+                return resumed_sent
+            target_count -= resumed_sent
         labels = list(chars)
         random.shuffle(labels)
         claimed: Set[int] = set()
         used: Set[str] = set()
         tries = 0
         for label in labels:
-            if len(picked) >= cfg.wp_count or tries >= 30 or STOP.is_set():
+            if len(picked) >= target_count or tries >= 30 or STOP.is_set():
                 break
             tags = list(chars[label]["tags"])
             tag = random.choice(tags)
@@ -1402,7 +2970,7 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
                 continue
             time.sleep(1)
             for post in order_posts(cfg, posts):
-                if label in used or not post_is_acceptable(cfg, hist, claimed, post, set(tags)):
+                if label in used or not post_is_acceptable(cfg, hist, claimed, post, set(tags), state=state):
                     continue
                 variant = wallpaper_variant(cfg, post, kind)
                 if not variant:
@@ -1428,12 +2996,26 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
                 picked.append(item)
                 break
         if not picked:
-            log(f"[WARN] no {kind} wallpaper found this time")
-            return 0
+            if resumed_sent == 0:
+                log(f"[WARN] no {kind} wallpaper found this time")
+            return resumed_sent
         if dry_run:
             return len(picked)
-        n = send_wallpapers(cfg, hist, picked, kind)
-        log(f"[DONE] sent {n}/{len(picked)} wallpaper(s) to Telegram")
+        if state is not None:
+            # Route all wallpaper drops (all modes & counts) through ContentQueue + DeliveryEngine (R3-05)
+            qm = ContentQueue(state)
+            engine = DeliveryEngine(cfg, hist, qm)
+            delivered_now = 0
+            for it in picked:
+                q_rec = qm.enqueue("danbooru", it.post, it.tag, it.char_tag, kind="wallpaper", wp_kind=kind, mode=cfg.wp_send)
+                claimed_q = qm.claim(q_rec["id"])
+                if claimed_q and engine.deliver_wallpaper_item(claimed_q, tmp_root):
+                    delivered_now += 1
+            n = delivered_now + resumed_sent
+            log(f"[DONE] sent {n}/{len(picked) + resumed_sent} wallpaper(s) to Telegram")
+            return n
+        n = send_wallpapers(cfg, hist, picked, kind) + resumed_sent
+        log(f"[DONE] sent {n}/{len(picked) + resumed_sent} wallpaper(s) to Telegram")
         return n
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
@@ -1451,7 +3033,7 @@ def birthday_labels(chars: Dict[str, dict], today_md: str, leap: bool) -> List[s
     return out
 
 
-def run_birthday(cfg: Config, hist: History, label: str, info: dict) -> int:
+def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Optional[State] = None) -> int:
     tmp_root = cfg.data_dir / "tmp_bday"
     shutil.rmtree(tmp_root, ignore_errors=True)
     tmp_root.mkdir(parents=True, exist_ok=True)
@@ -1471,11 +3053,11 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict) -> int:
                 time.sleep(2)
                 continue
             time.sleep(1)
-            ok = [p for p in posts if post_is_acceptable(cfg, hist, claimed, p, set(tags))]
+            ok = [p for p in posts if post_is_acceptable(cfg, hist, claimed, p, set(tags), state=state)]
             log(f"[INFO] {label} ({tag}): {len(posts)} posts fetched, {len(ok)} pass the filters, "
                 f"{sum(1 for p in ok if choose_variant(cfg, p))} sendable")
             while len(picked) < cfg.bday_count:
-                item = _pick_from(cfg, hist, claimed, posts, tmp_root, label, tag, set(tags))
+                item = _pick_from(cfg, hist, claimed, posts, tmp_root, label, tag, set(tags), state=state)
                 if not item:
                     break
                 picked.append(item)
@@ -1483,7 +3065,18 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict) -> int:
             log(f"[WARN] no images for {label}'s birthday")
             return 0
         headline = cfg.bday_message.replace("{name}", label).replace("{date}", time.strftime("%B %d").replace(" 0", " "))
-        n = send_batch(cfg, hist, picked, headline=headline)
+        if state is not None:
+            qm = ContentQueue(state)
+            engine = DeliveryEngine(cfg, hist, qm)
+            claimed_pairs: List[Tuple[Picked, dict]] = []
+            for it in picked:
+                q_rec = qm.enqueue("danbooru", it.post, it.tag, it.char_tag, kind="post", mode=cfg.send_as)
+                claimed_q = qm.claim(q_rec["id"])
+                if claimed_q is not None:
+                    claimed_pairs.append((it, claimed_q))
+            n = engine.deliver_post_batch(claimed_pairs, tmp_root, headline=headline)
+        else:
+            n = send_batch(cfg, hist, picked, headline=headline)
         log(f"[DONE] birthday spotlight for {label}: sent {n}/{len(picked)} image(s)")
         return n
     finally:
@@ -1587,12 +3180,27 @@ def run_extras(cfg: Config, hist: History, state: State, tick: bool = False) -> 
     except Exception as exc:
         log(f"[WARN] extras skipped: {exc}")
         return
-    if cfg.wp_per_day > 0 and schedule_due(state, "wp", wallpaper_slots(cfg), now_min) and _retry_ok("wp", tick):
-        try:
-            if run_wallpaper(cfg, hist, chars, cfg.wp_type):
-                mark_slot_done(state, "wp")
-        except Exception as exc:
-            log(f"[ERROR] wallpaper failed: {exc}")
+    if cfg.wp_per_day > 0 and schedule_due(state, "wp", wallpaper_offsets(cfg), cfg.wp_minute) and _retry_ok("wp", tick):
+        rem_day = _daily_remaining(cfg, state)
+        if rem_day is not None and rem_day <= 0:
+            log("[INFO] wallpaper drop deferred: global DAILY_POST_LIMIT reached")
+        else:
+            try:
+                wp_rec = state.get("wp") or {}
+                need = int(wp_rec.get("rem") or cfg.wp_count)
+                ask = min(need, rem_day) if rem_day is not None else need
+                sent = run_wallpaper(cfg, hist, chars, cfg.wp_type, count_override=ask, state=state)
+                if sent:
+                    _bump_daily_posted(state, sent)
+                    record_analytics(state, "wallpapers", sent)
+                if sent >= need:
+                    mark_slot_done(state, "wp", cfg.wp_minute)
+                elif sent > 0:
+                    wp_rec["rem"] = need - sent
+                    state.set("wp", wp_rec)
+                    log(f"[WARN] wallpaper drop partially delivered ({sent}/{need}); will retry remaining {need - sent}")
+            except Exception as exc:
+                log(f"[ERROR] wallpaper failed: {exc}")
     if cfg.birthdays:
         try:
             today = local_today()
@@ -1612,8 +3220,15 @@ def run_extras(cfg: Config, hist: History, state: State, tick: bool = False) -> 
                 for label in birthday_labels(chars, time.strftime("%m-%d"), _is_leap(lt.tm_year)):
                     if label in rec["done"] or STOP.is_set():
                         continue
+                    rem_day = _daily_remaining(cfg, state)
+                    if rem_day is not None and rem_day <= 0:
+                        log(f"[INFO] birthday spotlight for {label} deferred: global DAILY_POST_LIMIT reached")
+                        break
                     log(f"[INFO] it's {label}'s birthday!")
-                    if run_birthday(cfg, hist, label, chars[label]):
+                    b_sent = run_birthday(cfg, hist, label, chars[label], state=state)
+                    if b_sent:
+                        _bump_daily_posted(state, b_sent)
+                        record_analytics(state, "published", b_sent, profile="birthday")
                         rec["done"].append(label)
                         state.set("bday", rec)
         except Exception as exc:
@@ -1625,10 +3240,17 @@ def run_extras(cfg: Config, hist: History, state: State, tick: bool = False) -> 
             log(f"[ERROR] index update failed: {exc}")
     if cfg.hoyolab_official and time.time() - _EXTRA_TRIED.get("hoyolab", 0.0) >= cfg.hoyolab_interval * 60:
         _EXTRA_TRIED["hoyolab"] = time.time()
-        try:
-            run_hoyolab_official(cfg, state)
-        except Exception as exc:
-            log(f"[WARN] HoYoLAB official check failed: {exc}")
+        rem_day = _daily_remaining(cfg, state)
+        if rem_day is not None and rem_day <= 0:
+            log("[INFO] HoYoLAB official check deferred: global DAILY_POST_LIMIT reached")
+        else:
+            try:
+                o_sent = run_hoyolab_official(cfg, state)
+                if o_sent:
+                    _bump_daily_posted(state, o_sent)
+                    record_analytics(state, "official", o_sent)
+            except Exception as exc:
+                log(f"[WARN] HoYoLAB official check failed: {exc}")
     if (
         cfg.backup_gist_id
         and cfg.github_token
@@ -1638,8 +3260,10 @@ def run_extras(cfg: Config, hist: History, state: State, tick: bool = False) -> 
         _EXTRA_TRIED["gist_backup"] = time.time()
         try:
             backup_to_gist(cfg)
+            record_analytics(state, "backup", 1)
         except Exception as exc:
             log(f"[WARN] scheduled Gist backup failed: {exc}")
+            notify_admin_alert(cfg, state, "gist_backup", f"Scheduled Gist backup failed: <code>{html.escape(str(exc)[:200])}</code>")
 
 
 def _is_leap(year: int) -> bool:
@@ -1864,74 +3488,83 @@ def run_hoyolab_official(cfg: Config, state: State, dry_run: bool = False) -> in
             if not img_urls:
                 continue
 
-            if kind == "birthday":
-                if not cfg.hoyolab_birthdays:
-                    continue
-                today = local_today()
-                done_today = bday_done.get(today, [])
-                if title_val.lower() in done_today:
-                    seen_ids.append(pid)
-                    seen_set.add(pid)
-                    continue
-                quote = extract_hoyolab_quote(post)
-                # HoYoverse often posts both the main illustration (with full quote) and a chibi post;
-                # prefer posts that actually carry the character's birthday message.
-                if not quote:
-                    continue
-                caption = format_official_birthday_caption(cfg, title_val, quote)
-                img_url = img_urls[0]
-                ext = Path(urllib.parse.urlparse(img_url.split("?", 1)[0]).path).suffix.lstrip(".").lower()
-                if ext not in ("jpg", "jpeg", "png"):
-                    ext = "jpg"
-                dest = tmp_root / f"hoyo_{pid}.{ext}"
-                _download_hoyolab_image(img_url, dest)
-                if dry_run:
-                    log(f"[DRY-RUN] HoYoLAB birthday: {title_val} (post {pid}, {len(quote)} chars quote)")
-                    posted += 1
-                    continue
-                safe_name = re.sub(r"[\W_]+", "", title_val) or "birthday"
-                flags, _ = _send_files(cfg, "photo", [(dest, f"{safe_name}_birthday.{ext}")], caption)
-                if any(flags):
-                    posted += 1
-                    done_today.append(title_val.lower())
-                    bday_done = {today: done_today}
-                    seen_ids.append(pid)
-                    seen_set.add(pid)
-                    log(f"[HOYOLAB] posted official birthday card for {title_val} (post {pid})")
-
-            elif kind in ("calendar", "wallpaper", "special"):
-                if kind == "calendar" and not cfg.hoyolab_calendars:
-                    continue
-                if kind == "wallpaper" and not cfg.hoyolab_wallpapers:
-                    continue
-                if kind == "special" and not cfg.hoyolab_specials:
-                    continue
-                files_to_send: List[Tuple[Path, str]] = []
-                for idx, u in enumerate(img_urls[:10], start=1):
-                    ext = Path(urllib.parse.urlparse(u.split("?", 1)[0]).path).suffix.lstrip(".").lower()
+            try:
+                if kind == "birthday":
+                    if not cfg.hoyolab_birthdays:
+                        continue
+                    today = local_today()
+                    done_today = list(bday_done.get(today, []))
+                    if title_val.lower() in done_today:
+                        seen_ids.append(pid)
+                        seen_set.add(pid)
+                        if not dry_run:
+                            state.set("hoyolab_seen", seen_ids[-200:])
+                        continue
+                    quote = extract_hoyolab_quote(post)
+                    if not quote:
+                        continue
+                    caption = format_official_birthday_caption(cfg, title_val, quote)
+                    img_url = img_urls[0]
+                    ext = Path(urllib.parse.urlparse(img_url.split("?", 1)[0]).path).suffix.lstrip(".").lower()
                     if ext not in ("jpg", "jpeg", "png"):
                         ext = "jpg"
-                    dest = tmp_root / f"hoyo_{pid}_{idx}.{ext}"
-                    try:
-                        _download_hoyolab_image(u, dest)
-                        files_to_send.append((dest, f"{kind}_{pid}_{idx:02d}.{ext}"))
-                    except Exception as exc:
-                        log(f"[WARN] HoYoLAB {kind} image {idx} skipped: {exc}")
-                if not files_to_send:
-                    continue
-                icon = {"calendar": "🗓", "wallpaper": "🖼", "special": "✨"}[kind]
-                quote = extract_hoyolab_quote(post) if kind == "special" else ""
-                caption = format_official_special_caption(cfg, title_val, quote=quote, icon=icon)
-                if dry_run:
-                    log(f"[DRY-RUN] HoYoLAB {kind}: {title_val} ({len(files_to_send)} image(s))")
-                    posted += 1
-                    continue
-                flags, _ = _send_files(cfg, "photo", files_to_send, caption)
-                if any(flags):
-                    posted += 1
-                    seen_ids.append(pid)
-                    seen_set.add(pid)
-                    log(f"[HOYOLAB] posted official {kind}: {title_val} ({sum(flags)} img)")
+                    dest = tmp_root / f"hoyo_{pid}.{ext}"
+                    _download_hoyolab_image(img_url, dest)
+                    if dry_run:
+                        log(f"[DRY-RUN] HoYoLAB birthday: {title_val} (post {pid}, {len(quote)} chars quote)")
+                        posted += 1
+                        continue
+                    safe_name = re.sub(r"[\W_]+", "", title_val) or "birthday"
+                    flags, _ = _send_files(cfg, "photo", [(dest, f"{safe_name}_birthday.{ext}")], caption)
+                    if flags and all(flags):
+                        posted += 1
+                        done_today.append(title_val.lower())
+                        bday_done = {today: done_today}
+                        seen_ids.append(pid)
+                        seen_set.add(pid)
+                        state.set("hoyolab_seen", seen_ids[-200:])
+                        state.set("hoyolab_bday_done", bday_done)
+                        log(f"[HOYOLAB] posted official birthday card for {title_val} (post {pid})")
+
+                elif kind in ("calendar", "wallpaper", "special"):
+                    if kind == "calendar" and not cfg.hoyolab_calendars:
+                        continue
+                    if kind == "wallpaper" and not cfg.hoyolab_wallpapers:
+                        continue
+                    if kind == "special" and not cfg.hoyolab_specials:
+                        continue
+                    files_to_send: List[Tuple[Path, str]] = []
+                    target_urls = img_urls[:10]
+                    for idx, u in enumerate(target_urls, start=1):
+                        ext = Path(urllib.parse.urlparse(u.split("?", 1)[0]).path).suffix.lstrip(".").lower()
+                        if ext not in ("jpg", "jpeg", "png"):
+                            ext = "jpg"
+                        dest = tmp_root / f"hoyo_{pid}_{idx}.{ext}"
+                        try:
+                            _download_hoyolab_image(u, dest)
+                            files_to_send.append((dest, f"{kind}_{pid}_{idx:02d}.{ext}"))
+                        except Exception as exc:
+                            log(f"[WARN] HoYoLAB {kind} image {idx} skipped: {exc}")
+                    if not files_to_send:
+                        continue
+                    icon = {"calendar": "🗓", "wallpaper": "🖼", "special": "✨"}[kind]
+                    quote = extract_hoyolab_quote(post) if kind == "special" else ""
+                    caption = format_official_special_caption(cfg, title_val, quote=quote, icon=icon)
+                    if dry_run:
+                        log(f"[DRY-RUN] HoYoLAB {kind}: {title_val} ({len(files_to_send)} image(s))")
+                        posted += 1
+                        continue
+                    flags, _ = _send_files(cfg, "photo", files_to_send, caption)
+                    if flags and all(flags) and len(files_to_send) == len(target_urls):
+                        posted += 1
+                        seen_ids.append(pid)
+                        seen_set.add(pid)
+                        state.set("hoyolab_seen", seen_ids[-200:])
+                        log(f"[HOYOLAB] posted official {kind}: {title_val} ({sum(flags)} img)")
+                    elif any(flags):
+                        log(f"[WARN] HoYoLAB {kind} '{title_val}' only partially delivered ({sum(flags)}/{len(target_urls)}); will not mark fully seen")
+            except Exception as exc:
+                log(f"[WARN] HoYoLAB post {pid} failed (continuing): {exc}")
 
         if not dry_run:
             state.set("hoyolab_seen", seen_ids[-200:])
@@ -1958,8 +3591,11 @@ def run_check(cfg: Config) -> int:
             if m.get("status") not in ("administrator", "creator"):
                 log("[FAIL] the bot is not an admin of that chat (channels need admin + 'Post messages')")
                 ok = False
+            elif chat.get("type") == "channel" and m.get("status") == "administrator" and not m.get("can_post_messages"):
+                log("[FAIL] bot is admin in the channel but lacks 'Post messages' permission")
+                ok = False
             else:
-                log(f"[OK] bot is {m.get('status')} in the chat")
+                log(f"[OK] bot is {m.get('status')} in the chat (posting allowed)")
     except Exception as exc:
         log(f"[FAIL] Telegram: {exc}")
         ok = False
@@ -2165,21 +3801,36 @@ def create_backup_zip(cfg: Config, dest_zip: Path) -> List[str]:
 
 def restore_from_zip(cfg: Config, zip_path: Path) -> List[str]:
     """Validate and extract backup JSON files from a .zip archive into cfg.data_dir."""
+    max_entry = 25 * 1024 * 1024
+    max_total = 50 * 1024 * 1024
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
-    restored: List[str] = []
+    parsed_files: Dict[str, dict] = {}
+    total_uncompressed = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
         for fname in BACKUP_DATA_FILES:
-            if fname not in zf.namelist():
+            try:
+                zinfo = zf.getinfo(fname)
+            except KeyError:
                 continue
-            raw = zf.read(fname).decode("utf-8")
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
-                continue
-            dest = cfg.data_dir / fname
-            tmp = dest.with_suffix(".tmp")
-            tmp.write_text(json.dumps(parsed, separators=(",", ":")), encoding="utf-8")
-            os.replace(tmp, dest)
-            restored.append(fname)
+            if zinfo.file_size > max_entry or total_uncompressed + zinfo.file_size > max_total:
+                raise ValueError(f"backup entry '{fname}' exceeds safe decompressed size limit")
+            buf = bytearray()
+            with zf.open(zinfo, "r") as ef:
+                while True:
+                    chunk = ef.read(65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > max_entry or total_uncompressed + len(buf) > max_total:
+                        raise ValueError(f"backup entry '{fname}' exceeds safe decompressed size limit")
+            total_uncompressed += len(buf)
+            parsed = json.loads(buf.decode("utf-8"))
+            if isinstance(parsed, dict):
+                parsed_files[fname] = parsed
+    restored: List[str] = []
+    for fname, parsed in parsed_files.items():
+        _atomic_write_json(cfg.data_dir / fname, parsed)
+        restored.append(fname)
     if not restored:
         raise ValueError("zip contained no valid history.json / state.json / characters.json")
     return restored
@@ -2212,6 +3863,7 @@ def _download_tg_file(cfg: Config, file_id: str, dest: Path, max_bytes: int = 20
 ADMIN_MENU_COMMANDS = [
     {"command": "start", "description": "Open interactive control dashboard"},
     {"command": "status", "description": "Show live bot status & controls"},
+    {"command": "stats", "description": "Show daily/weekly analytics & health"},
     {"command": "post", "description": "Post now: /post [character] [count]"},
     {"command": "wallpaper", "description": "Send wallpaper: /wallpaper [pc|mobile]"},
     {"command": "official", "description": "Check HoYoLAB official posts now"},
@@ -2222,6 +3874,13 @@ ADMIN_MENU_COMMANDS = [
     {"command": "config", "description": "Show active config & live overrides"},
     {"command": "resetconfig", "description": "Clear live overrides back to .env"},
     {"command": "fav", "description": "Favorites: /fav [add|del] <name> [w]"},
+    {"command": "schedule", "description": "View daily schedule, quiet hours & limits"},
+    {"command": "queue", "description": "View pending & failed content queue"},
+    {"command": "retry", "description": "Retry all failed queue items"},
+    {"command": "clearqueue", "description": "Clear pending content queue (with confirm)"},
+    {"command": "skip", "description": "Skip the next scheduled slot"},
+    {"command": "profiles", "description": "List content tag profiles"},
+    {"command": "setprofile", "description": "Switch active profile: /setprofile <name>"},
     {"command": "char", "description": "Custom chars: /char [add|del|find] ..."},
     {"command": "logs", "description": "Show recent logs: /logs [count]"},
     {"command": "refreshchars", "description": "Rebuild character/gender cache"},
@@ -2312,6 +3971,12 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
         cfg.alias_text = "; ".join(parts)
     else:
         cfg.alias_text = cfg.base_alias_text
+    ap = state.get("active_profile")
+    if isinstance(ap, str) and ap.strip():
+        cfg.active_profile = ap.strip().lower()
+    ov = state.get("overrides")
+    if isinstance(ov, dict) and ov.get("approval_mode") in ("auto", "manual"):
+        cfg.approval_mode = str(ov["approval_mode"])
 
 
 def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool, str]:
@@ -2352,6 +4017,10 @@ def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool
         if not v.isdigit() or not (0 <= int(v) <= 10):
             return False, "fav_min must be 0..10"
         ov["fav_min"] = int(v)
+    elif k in ("approval", "approval_mode"):
+        if v not in ("auto", "manual"):
+            return False, "approval_mode must be 'auto' or 'manual'"
+        ov["approval_mode"] = v
     elif k == "fav_max":
         if not v.isdigit() or not (0 <= int(v) <= 10):
             return False, "fav_max must be 0..10"
@@ -2369,7 +4038,7 @@ def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool
                 return False, "rating must be g, s, q, e (comma-separated) or any"
             ov["rating"] = ",".join(parsed)
     else:
-        return False, "Allowed keys: interval, count, rating, gender, female_chance, male_chance, max_streak, min_score, fav_chance, fav_min, fav_max"
+        return False, "Allowed keys: interval, count, rating, gender, female_chance, male_chance, max_streak, min_score, fav_chance, fav_min, fav_max, approval_mode"
     state.set("overrides", ov)
     apply_state_overrides(cfg, state)
     return True, f"Updated <b>{html.escape(k)}</b> → <code>{html.escape(str(ov.get(k, ov.get('female_chance', v))))}</code>"
@@ -2625,6 +4294,282 @@ def _update_char_cache_incremental(cfg: Config, label: str, tags: List[str], rem
     return gender
 
 
+MAX_ANALYTICS_DAYS = 30
+ALERT_COOLDOWN_SECONDS = 1800
+
+
+def record_analytics(state: State, event: str, count: int = 1, profile: str = "") -> None:
+    """Record bounded daily analytics (last 30 days) and monitoring timestamps."""
+    if count <= 0 and event != "failed":
+        return
+    today = local_today()
+    now = time.time()
+
+    def _upd(data: Dict[str, object]) -> None:
+        _default_state_sections(data)
+        an = data.get("analytics")
+        if not isinstance(an, dict):
+            an = {}
+        daily = an.get("daily")
+        if not isinstance(daily, dict):
+            daily = {}
+        day_rec = daily.get(today)
+        if not isinstance(day_rec, dict):
+            day_rec = {"published": 0, "wallpapers": 0, "official": 0, "failed": 0, "profiles": {}}
+        if event in ("published", "wallpapers", "official", "failed"):
+            day_rec[event] = int(day_rec.get(event) or 0) + max(1, count)
+        if profile:
+            profs = dict(day_rec.get("profiles") or {})
+            profs[profile] = int(profs.get(profile) or 0) + max(1, count)
+            day_rec["profiles"] = profs
+        daily[today] = day_rec
+        # Keep only the most recent MAX_ANALYTICS_DAYS days
+        if len(daily) > MAX_ANALYTICS_DAYS:
+            keep = sorted(daily)[-MAX_ANALYTICS_DAYS:]
+            daily = {k: daily[k] for k in keep}
+        an["daily"] = daily
+        data["analytics"] = an
+
+        mon = data["monitoring"]
+        if event in ("published", "wallpapers", "official", "backup"):
+            mon["last_success"][event] = now
+            if event != "backup":
+                mon["consecutive_failures"] = 0
+        elif event == "failed":
+            mon["consecutive_failures"] = int(mon.get("consecutive_failures") or 0) + 1
+            mon["last_errors"]["last_failure_at"] = now
+
+    state.update(_upd)
+
+
+def notify_admin_alert(cfg: Config, state: State, key: str, message: str,
+                       cooldown_s: int = ALERT_COOLDOWN_SECONDS) -> bool:
+    """Send an admin alert with per-key cooldown so repeated errors never flood DM."""
+    if not cfg.admin_ids:
+        return False
+    now = time.time()
+
+    def _should_send(data: Dict[str, object]) -> bool:
+        _default_state_sections(data)
+        alerts = data["monitoring"].setdefault("alert_ts", {})
+        last_ts = float(alerts.get(key) or 0.0)
+        if now - last_ts < cooldown_s:
+            return False
+        alerts[key] = now
+        return True
+
+    if not state.update(_should_send):
+        return False
+    for uid in sorted(cfg.admin_ids):
+        _send_admin_msg(cfg, str(uid), f"🚨 <b>Bot Alert</b>\n{message}")
+    return True
+
+
+def _build_stats_view(cfg: Config, hist: History, state: State) -> str:
+    today = local_today()
+    an = state.get("analytics") or {}
+    daily = an.get("daily") or {}
+    t_rec = daily.get(today) or {}
+    recent_days = sorted(daily)[-7:]
+    w_pub = sum(int((daily[d] or {}).get("published") or 0) for d in recent_days)
+    w_wp = sum(int((daily[d] or {}).get("wallpapers") or 0) for d in recent_days)
+    w_off = sum(int((daily[d] or {}).get("official") or 0) for d in recent_days)
+    w_fail = sum(int((daily[d] or {}).get("failed") or 0) for d in recent_days)
+
+    mon = state.get("monitoring") or {}
+    last_ok = mon.get("last_success") or {}
+    pub_ts = float(last_ok.get("published") or 0)
+    bkp_ts = float(last_ok.get("backup") or 0)
+    pub_ago = f"{_fmt_eta(time.time() - pub_ts)} ago" if pub_ts else "never"
+    bkp_ago = f"{_fmt_eta(time.time() - bkp_ts)} ago" if bkp_ts else "never"
+    consec = int(mon.get("consecutive_failures") or 0)
+    qs = ContentQueue(state).summary()
+    js = JobManager(state).summary()
+
+    return "\n".join([
+        f"📊 <b>Analytics &amp; Health</b> · <b>{html.escape(_resolve_chat_name(cfg))}</b>",
+        "",
+        f"<b>Today ({today}):</b>",
+        f"• Published: <b>{t_rec.get('published', 0)}</b> · Wallpapers: <b>{t_rec.get('wallpapers', 0)}</b> · Official: <b>{t_rec.get('official', 0)}</b> · Errors: <b>{t_rec.get('failed', 0)}</b>",
+        "",
+        f"<b>Last {len(recent_days)} day(s):</b>",
+        f"• Published: <b>{w_pub}</b> · Wallpapers: <b>{w_wp}</b> · Official: <b>{w_off}</b> · Errors: <b>{w_fail}</b>",
+        "",
+        "<b>Health &amp; Queues:</b>",
+        f"• Last publish: <b>{pub_ago}</b> · Last backup: <b>{bkp_ago}</b>",
+        f"• Consecutive failures: <b>{consec}</b> · History: <b>{len(hist.ids):,}</b>",
+        f"• Content queue: <b>{qs['pending']}</b> pending / <b>{qs['partial']}</b> partial / <b>{qs['failed']}</b> failed",
+        f"• Jobs: <b>{js['pending']}</b> pending / <b>{js['completed']}</b> completed / <b>{js['failed']}</b> failed",
+    ])
+
+
+def _build_queue_view(state: State) -> str:
+    qm = ContentQueue(state)
+    s = qm.summary()
+    q = state.get("queue") or {}
+    failed_items = [it for it in (q.get("failed") or []) if isinstance(it, dict)][-5:]
+    pending_items = [it for it in (q.get("pending") or []) if isinstance(it, dict)][:5]
+    lines = [
+        "📦 <b>Content Queue</b>",
+        "",
+        f"Pending: <b>{s['pending']}</b> · Partial: <b>{s['partial']}</b> · Processing: <b>{s['processing']}</b>",
+        f"Completed: <b>{s['completed']}</b> · Failed: <b>{s['failed']}</b>",
+    ]
+    if pending_items:
+        lines.append("")
+        lines.append("<b>Next in queue:</b>")
+        for it in pending_items:
+            lines.append(f"• <code>{html.escape(str(it.get('id')))}</code> ({it.get('status')}) — {html.escape(str(it.get('label')))}")
+    if failed_items:
+        lines.append("")
+        lines.append("<b>Recent failures:</b>")
+        for it in failed_items:
+            lines.append(f"• <code>{html.escape(str(it.get('id')))}</code>: <i>{html.escape(str(it.get('last_error') or 'error')[:80])}</i>")
+    lines.append("")
+    lines.append("Commands: <code>/retry</code> · <code>/clearqueue</code>")
+    return "\n".join(lines)
+
+
+def _create_confirm(state: State, action: str, payload: Optional[dict] = None) -> Tuple[str, dict]:
+    """Create a 5-minute expiring confirmation token for destructive admin actions."""
+    token = uuid.uuid4().hex[:8]
+    now = time.time()
+
+    def _save(data: Dict[str, object]) -> None:
+        confs = dict(data.get("confirmations") or {})
+        confs = {k: v for k, v in confs.items() if isinstance(v, dict) and now - float(v.get("ts") or 0) < 300}
+        confs[token] = {"action": action, "payload": payload or {}, "ts": now}
+        data["confirmations"] = confs
+
+    state.update(_save)
+    kb = {
+        "inline_keyboard": [[
+            {"text": "✅ Confirm", "callback_data": f"cf:{token}:yes"},
+            {"text": "❌ Cancel", "callback_data": f"cf:{token}:no"},
+        ]]
+    }
+    return token, kb
+
+
+def _pop_confirm(state: State, token: str) -> Optional[dict]:
+    now = time.time()
+
+    def _pop(data: Dict[str, object]) -> Optional[dict]:
+        confs = dict(data.get("confirmations") or {})
+        rec = confs.pop(token, None)
+        data["confirmations"] = confs
+        if isinstance(rec, dict) and (now - float(rec.get("ts") or 0)) <= 300:
+            return rec
+        return None
+
+    return state.update(_pop)
+
+
+MAX_PENDING_APPROVALS = 30
+
+
+def _send_approval_previews(cfg: Config, state: State, picked: List[Picked], slot_time: str = "") -> int:
+    """Persist approval records BEFORE sending previews; retain uncertain_delivery on ambiguous errors
+    and never silently evict unresolved approvals past MAX_PENDING_APPROVALS (4.1, R3-04, R4-04, R4-06)."""
+    if not cfg.admin_ids:
+        return 0
+    sent = 0
+    for it in picked:
+        cur_aps = state.get("approvals") or {}
+        if isinstance(cur_aps, dict) and len(cur_aps) >= MAX_PENDING_APPROVALS:
+            log(f"[WARN] approval queue at capacity ({len(cur_aps)}/{MAX_PENDING_APPROVALS}); refusing to add more without silent eviction")
+            notify_admin_alert(
+                cfg, state, "approval_cap",
+                f"Approval queue is full ({len(cur_aps)}/{MAX_PENDING_APPROVALS} pending). Please approve or reject older previews before new ones are queued.",
+            )
+            break
+
+        aid = uuid.uuid4().hex[:8]
+        rec = {
+            "post": {
+                "id": it.pid,
+                "md5": it.md5,
+                "file_ext": it.ext,
+                "file_size": int(it.post.get("file_size") or 0),
+                "file_url": str(it.post.get("file_url") or ""),
+                "large_file_url": str(it.post.get("large_file_url") or ""),
+                "image_width": int(it.post.get("image_width") or 0),
+                "image_height": int(it.post.get("image_height") or 0),
+                "rating": str(it.post.get("rating") or ""),
+                "score": int(it.post.get("score") or 0),
+                "tag_string_artist": str(it.post.get("tag_string_artist") or ""),
+                "tag_string_copyright": str(it.post.get("tag_string_copyright") or ""),
+            },
+            "char_tag": it.tag,
+            "label": it.char_tag,
+            "slot_time": slot_time,
+            "status": "pending",
+            "ts": time.time(),
+            "message_id": 0,
+        }
+        def _save_ap(d: Dict[str, object], _aid: str = aid, _rec: dict = rec) -> None:
+            aps = dict(d.get("approvals") or {})
+            aps[_aid] = _rec
+            d["approvals"] = aps
+        state.update(_save_ap)
+
+        artists = str(it.post.get("tag_string_artist") or "").split()
+        art_txt = artists[0].replace("_", " ") if artists else "unknown"
+        w = int(it.post.get("image_width") or 0)
+        h = int(it.post.get("image_height") or 0)
+        cap = (
+            f"🧐 <b>Pending Approval</b> · <b>{html.escape(it.char_tag)}</b>\n"
+            f"Post <code>{it.pid}</code> · Score <b>{it.post.get('score', 0)}</b> · {w}×{h}\n"
+            f"Artist: <code>{html.escape(art_txt)}</code>"
+        )
+        kb = {
+            "inline_keyboard": [[
+                {"text": "✅ Approve & Post", "callback_data": f"ap:{aid}:yes"},
+                {"text": "❌ Reject", "callback_data": f"ap:{aid}:no"},
+            ]]
+        }
+        delivered_mid = 0
+        ambiguous_err = False
+        for uid in sorted(cfg.admin_ids):
+            try:
+                res = tg_call(cfg, "sendPhoto", {
+                    "chat_id": str(uid), "caption": cap, "parse_mode": "HTML",
+                    "reply_markup": json.dumps(kb),
+                }, [("photo", f"{it.pid}.{it.ext}", it.path)])
+                delivered_mid = int((res or {}).get("message_id") or 0) if isinstance(res, dict) else 1
+                sent += 1
+                break
+            except TelegramError as exc:
+                log(f"[WARN] approval preview failed for {it.pid}: {exc}")
+                if exc.ambiguous:
+                    ambiguous_err = True
+                    break
+            except Exception as exc:
+                log(f"[WARN] approval preview failed for {it.pid}: {exc}")
+        if delivered_mid:
+            def _set_mid(d: Dict[str, object], _aid: str = aid, _mid: int = delivered_mid) -> None:
+                aps = dict(d.get("approvals") or {})
+                if isinstance(aps.get(_aid), dict):
+                    aps[_aid]["message_id"] = _mid
+                    aps[_aid]["status"] = "delivered"
+                    d["approvals"] = aps
+            state.update(_set_mid)
+        elif ambiguous_err:
+            def _mark_unc(d: Dict[str, object], _aid: str = aid) -> None:
+                aps = dict(d.get("approvals") or {})
+                if isinstance(aps.get(_aid), dict):
+                    aps[_aid]["status"] = "uncertain_delivery"
+                    d["approvals"] = aps
+            state.update(_mark_unc)
+        else:
+            def _drop_ap(d: Dict[str, object], _aid: str = aid) -> None:
+                aps = dict(d.get("approvals") or {})
+                aps.pop(_aid, None)
+                d["approvals"] = aps
+            state.update(_drop_ap)
+    return sent
+
+
 def _build_logs_view(n: int = 25) -> str:
     n = max(1, min(60, n))
     lines = list(LOG_RING)[-n:]
@@ -2640,6 +4585,7 @@ def _build_help_view() -> str:
         "",
         "<b>Dashboard &amp; Info</b>",
         "• <code>/start</code>, <code>/status</code> — Interactive control panel",
+        "• <code>/stats</code> — Daily &amp; weekly analytics and health",
         "• <code>/logs [n]</code> — Last n console log lines (default 25)",
         "• <code>/config</code> — Active settings &amp; live overrides",
         "",
@@ -2652,10 +4598,13 @@ def _build_help_view() -> str:
         "",
         "<b>Live Controls (persisted)</b>",
         "• <code>/pause</code> / <code>/resume</code> — Pause or resume schedule",
+        "• <code>/schedule</code> / <code>/skip</code> — View slots, quiet hours, or skip next slot",
+        "• <code>/queue</code> / <code>/retry</code> / <code>/clearqueue</code> — Manage content queue",
         "• <code>/set &lt;key&gt; &lt;val&gt;</code> — Live override (interval, count, rating, gender, female_chance, max_streak, min_score)",
         "• <code>/resetconfig</code> — Revert live overrides to .env",
         "• <code>/fav [add|del] &lt;name&gt; [weight]</code> — Manage favorites",
         "• <code>/char [add|del|find] ...</code> — Add, remove, or search custom characters",
+        "• <code>/profiles</code> / <code>/setprofile &lt;name&gt;</code> — View or switch tag profiles",
         "",
         "<b>Maintenance</b>",
         "• <code>/ban &lt;post_id&gt;</code> — Permanently block a Danbooru post",
@@ -2761,10 +4710,116 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                     msg = cb.get("message") or {}
                     chat_id = str((msg.get("chat") or {}).get("id") or "")
                     msg_id = int(msg.get("message_id") or 0)
-                    if not sender or int(sender) not in cfg.admin_ids:
+                    chat_type = str((msg.get("chat") or {}).get("type") or "")
+                    if not sender or int(sender) not in cfg.admin_ids or chat_type != "private":
                         continue
                     toast = ""
-                    if data.startswith("g:"):
+                    if data.startswith("cf:"):
+                        _, tok, ans = (data.split(":", 2) + ["", ""])[:3]
+                        rec = _pop_confirm(state, tok)
+                        if not rec:
+                            toast = "Expired or already used"
+                            if msg_id:
+                                _edit_admin_msg(cfg, chat_id, msg_id, "⌛ Confirmation expired or already processed.")
+                        elif ans != "yes":
+                            toast = "Cancelled"
+                            if msg_id:
+                                _edit_admin_msg(cfg, chat_id, msg_id, "❌ Action cancelled.")
+                        else:
+                            act = str(rec.get("action") or "")
+                            pl = rec.get("payload") or {}
+                            toast = "Confirmed"
+                            if act == "resetconfig":
+                                state.set("overrides", {})
+                                state.set("favorites_override", None)
+                                if msg_id:
+                                    _edit_admin_msg(cfg, chat_id, msg_id, "♻️ Live overrides cleared. Restarting...")
+                                _queue_action("restart", chat_id)
+                            elif act == "clearqueue":
+                                cnt = ContentQueue(state).clear_pending()
+                                if msg_id:
+                                    _edit_admin_msg(cfg, chat_id, msg_id, f"🗑 Cleared <b>{cnt}</b> pending queue item(s) (in-progress items left untouched).")
+                            elif act == "clearuncertain":
+                                def _drop_unc(d: Dict[str, object]) -> int:
+                                    aps = dict(d.get("approvals") or {})
+                                    drop_keys = [k for k, v in aps.items() if isinstance(v, dict) and v.get("status") == "uncertain_delivery"]
+                                    for k in drop_keys:
+                                        aps.pop(k, None)
+                                    d["approvals"] = aps
+                                    return len(drop_keys)
+                                dropped = int(state.update(_drop_unc))
+                                if msg_id:
+                                    _edit_admin_msg(cfg, chat_id, msg_id, f"🧹 Discarded <b>{dropped}</b> uncertain-delivery approval record(s).")
+                            elif act == "restore_gist":
+                                if msg_id:
+                                    _edit_admin_msg(cfg, chat_id, msg_id, "📥 Restoring from GitHub Gist...")
+                                _queue_action("restore_gist", chat_id)
+                            elif act == "restore_zip":
+                                if msg_id:
+                                    _edit_admin_msg(cfg, chat_id, msg_id, "📥 Restoring from backup .zip...")
+                                _queue_action("restore_zip", chat_id, pl)
+                    elif data.startswith("ap:"):
+                        _, aid, ans = (data.split(":", 2) + ["", ""])[:3]
+                        def _handle_ap(d: Dict[str, object]) -> Optional[dict]:
+                            _default_state_sections(d)
+                            aps = dict(d.get("approvals") or {})
+                            r = aps.pop(aid, None)
+                            if not isinstance(r, dict):
+                                return None
+                            if ans != "no":
+                                # Persist durable queue item atomically BEFORE consuming approval (R3-06)
+                                p_obj = r.get("post") or {}
+                                pid = int(p_obj.get("id") or 0)
+                                q_item = {
+                                    "id": f"danbooru_approved_post_{pid}",
+                                    "source": "danbooru",
+                                    "kind": "approved_post",
+                                    "wp_kind": "",
+                                    "mode": cfg.send_as,
+                                    "post_id": pid,
+                                    "post": copy.deepcopy(p_obj),
+                                    "char_tag": str(r.get("char_tag") or ""),
+                                    "label": str(r.get("label") or ""),
+                                    "notify_chat_id": chat_id,
+                                    "priority": 10,
+                                    "status": "pending",
+                                    "attempts": 0,
+                                    "max_attempts": 3,
+                                    "next_attempt": time.time(),
+                                    "created_at": time.time(),
+                                    "updated_at": time.time(),
+                                    "delivery": {"preview": False, "document": False},
+                                    "last_error": "",
+                                }
+                                q_pend = d["queue"]["pending"]
+                                if not any(isinstance(x, dict) and x.get("id") == q_item["id"] for x in q_pend):
+                                    q_pend.append(q_item)
+                            d["approvals"] = aps
+                            return r
+                        ap_rec = state.update(_handle_ap)
+                        if not isinstance(ap_rec, dict):
+                            toast = "Already handled or expired"
+                        elif ans == "no":
+                            p_obj = ap_rec.get("post") or {}
+                            hist.add(int(p_obj.get("id") or 0), str(p_obj.get("md5") or ""))
+                            _sync_slot_approval_state(state, str(ap_rec.get("slot_time") or ""))
+                            toast = "❌ Rejected"
+                            if msg_id:
+                                try:
+                                    tg_call(cfg, "editMessageCaption", {"chat_id": chat_id, "message_id": str(msg_id), "caption": f"❌ Rejected post <code>{p_obj.get('id')}</code>.", "parse_mode": "HTML"})
+                                except Exception:
+                                    pass
+                        else:
+                            _sync_slot_approval_state(state, str(ap_rec.get("slot_time") or ""))
+                            toast = "✅ Queued to publish"
+                            WAKE.set()
+                            if msg_id:
+                                p_obj = ap_rec.get("post") or {}
+                                try:
+                                    tg_call(cfg, "editMessageCaption", {"chat_id": chat_id, "message_id": str(msg_id), "caption": f"✅ Approved post <code>{p_obj.get('id')}</code> — queued for delivery...", "parse_mode": "HTML"})
+                                except Exception:
+                                    pass
+                    elif data.startswith("g:"):
                         mode = data.split(":", 1)[1]
                         ok, _ = _set_override(cfg, state, "gender", mode)
                         toast = f"Gender → {mode.upper()}" if ok else "Invalid gender"
@@ -2822,7 +4877,8 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                 chat_id = str((msg.get("chat") or {}).get("id") or "")
                 text = str(msg.get("text") or msg.get("caption") or "").strip()
                 doc = msg.get("document") or (msg.get("reply_to_message") or {}).get("document")
-                if not sender or int(sender) not in cfg.admin_ids or not text.startswith("/"):
+                chat_type = str((msg.get("chat") or {}).get("type") or "")
+                if not sender or int(sender) not in cfg.admin_ids or chat_type != "private" or not text.startswith("/"):
                     continue
                 parts = text.split()
                 cmd = parts[0].split("@")[0].lower()
@@ -2834,16 +4890,186 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                     _send_admin_msg(cfg, chat_id, txt, kb)
                 elif cmd == "/help":
                     _send_admin_msg(cfg, chat_id, _build_help_view())
+                elif cmd == "/stats":
+                    _send_admin_msg(cfg, chat_id, _build_stats_view(cfg, hist, state))
                 elif cmd == "/logs":
                     n = int(args[0]) if args and args[0].isdigit() else 25
                     _send_admin_msg(cfg, chat_id, _build_logs_view(n))
+                elif cmd == "/profiles":
+                    profs = get_profiles(state)
+                    active_name, _ = get_active_profile(cfg, state)
+                    rows = [
+                        f"• <b>{html.escape(pname)}</b>{' ✓' if pname == active_name else ''} — {html.escape(str(pdef.get('description') or pdef.get('mode') or ''))}"
+                        for pname, pdef in sorted(profs.items())
+                    ]
+                    _send_admin_msg(
+                        cfg, chat_id,
+                        "🏷 <b>Content Profiles</b>\n\n" + "\n".join(rows) + "\n\nSwitch: <code>/setprofile characters</code>"
+                    )
+                elif cmd == "/setprofile":
+                    profs = get_profiles(state)
+                    if not args:
+                        _send_admin_msg(cfg, chat_id, f"Usage: <code>/setprofile &lt;name&gt;</code>\nAvailable: <code>{html.escape(', '.join(sorted(profs)))}</code>")
+                    else:
+                        target = args[0].strip().lower()
+                        if target not in profs:
+                            _send_admin_msg(cfg, chat_id, f"❌ Unknown profile <code>{html.escape(target)}</code>. Available: <code>{html.escape(', '.join(sorted(profs)))}</code>")
+                        else:
+                            state.set("active_profile", target)
+                            apply_state_overrides(cfg, state)
+                            _send_admin_msg(cfg, chat_id, f"✅ Active profile switched to <b>{html.escape(target)}</b>.")
                 elif cmd == "/config":
                     _send_admin_msg(cfg, chat_id, _build_config_view(cfg, state))
                 elif cmd == "/resetconfig":
-                    state.set("overrides", {})
-                    state.set("favorites_override", None)
-                    _send_admin_msg(cfg, chat_id, "♻️ Live overrides cleared. Restarting to reload .env defaults...")
-                    _queue_action("restart", chat_id)
+                    _, kb = _create_confirm(state, "resetconfig")
+                    _send_admin_msg(cfg, chat_id, "⚠️ Clear all live overrides and restart?", kb)
+                elif cmd == "/queue":
+                    _send_admin_msg(cfg, chat_id, _build_queue_view(state))
+                elif cmd == "/retry":
+                    inc_unc = bool(args and args[0].lower() == "uncertain")
+                    cnt = ContentQueue(state).retry_failed(include_uncertain=inc_unc)
+                    WAKE.set()
+                    note = " (including uncertain_delivery — check channel for duplicates)" if inc_unc else ""
+                    _send_admin_msg(cfg, chat_id, f"🔁 Re-queued <b>{cnt}</b> failed item(s){note}." if cnt else "No retryable failed items in queue (use <code>/retry uncertain</code> to force-retry ambiguous writes).")
+                elif cmd == "/clearqueue":
+                    _, kb = _create_confirm(state, "clearqueue")
+                    _send_admin_msg(cfg, chat_id, "⚠️ Clear all pending items from the content queue?", kb)
+                elif cmd == "/approvals":
+                    aps = state.get("approvals") or {}
+                    valid_aps = [
+                        (aid, rec) for aid, rec in (aps.items() if isinstance(aps, dict) else [])
+                        if isinstance(rec, dict)
+                    ]
+                    if not valid_aps:
+                        _send_admin_msg(cfg, chat_id, "🧐 <b>Pending Approvals</b>\n\nNo pending approval records.")
+                    else:
+                        rows = []
+                        unc_cnt = 0
+                        def _safe_ts(val: object) -> float:
+                            if val is None or isinstance(val, bool):
+                                return 0.0
+                            try:
+                                v = float(val)
+                                return v if math.isfinite(v) else 0.0
+                            except (TypeError, ValueError):
+                                return 0.0
+                        for aid, rec in sorted(valid_aps, key=lambda kv: _safe_ts(kv[1].get("ts"))):
+                            st_lbl = str(rec.get("status") or "delivered")
+                            if st_lbl == "uncertain_delivery":
+                                unc_cnt += 1
+                            post_d = rec.get("post") if isinstance(rec.get("post"), dict) else {}
+                            raw_pid = post_d.get("id")
+                            try:
+                                pid_txt = str(int(raw_pid)) if raw_pid is not None and not isinstance(raw_pid, bool) else "?"
+                            except (TypeError, ValueError):
+                                pid_txt = "?"
+                            lbl = str(rec.get("label") or "")
+                            rows.append(f"• <code>{html.escape(str(aid))}</code> · post <code>{pid_txt}</code> ({html.escape(lbl)}) — <b>{html.escape(st_lbl)}</b>")
+                        extra = (
+                            "\n\nReconcile: <code>/reconcile &lt;id&gt; delivered|retry|discard</code> or <code>/clearuncertain</code>"
+                            if unc_cnt else ""
+                        )
+                        _send_admin_msg(cfg, chat_id, f"🧐 <b>Pending Approvals</b> ({len(rows)}/{MAX_PENDING_APPROVALS})\n\n" + "\n".join(rows[:25]) + extra)
+                elif cmd == "/reconcile":
+                    if len(args) < 2 or args[1].lower() not in ("delivered", "retry", "discard"):
+                        _send_admin_msg(cfg, chat_id, "Usage: <code>/reconcile &lt;approval_id&gt; delivered|retry|discard</code>")
+                    else:
+                        aid, mode = args[0].strip(), args[1].strip().lower()
+                        def _pop_rec(d: Dict[str, object]) -> Optional[dict]:
+                            aps = dict(d.get("approvals") or {})
+                            r = aps.pop(aid, None)
+                            if not isinstance(r, dict):
+                                return None
+                            if mode == "retry":
+                                # Deliberate admin-authorized publish into durable queue (warns of duplicate risk)
+                                p_obj = r.get("post") if isinstance(r.get("post"), dict) else {}
+                                pid = int(p_obj.get("id") or 0)
+                                _default_state_sections(d)
+                                q_item = {
+                                    "id": f"danbooru_approved_post_{pid}",
+                                    "source": "danbooru",
+                                    "kind": "approved_post",
+                                    "wp_kind": "",
+                                    "mode": cfg.send_as,
+                                    "post_id": pid,
+                                    "post": copy.deepcopy(p_obj),
+                                    "char_tag": str(r.get("char_tag") or ""),
+                                    "label": str(r.get("label") or ""),
+                                    "notify_chat_id": chat_id,
+                                    "priority": 10,
+                                    "status": "pending",
+                                    "attempts": 0,
+                                    "max_attempts": 3,
+                                    "next_attempt": time.time(),
+                                    "created_at": time.time(),
+                                    "updated_at": time.time(),
+                                    "delivery": {"preview": False, "document": False},
+                                    "last_error": "",
+                                }
+                                if not any(isinstance(x, dict) and x.get("id") == q_item["id"] for x in d["queue"]["pending"]):
+                                    d["queue"]["pending"].append(q_item)
+                            d["approvals"] = aps
+                            return r
+                        rec = state.update(_pop_rec)
+                        if not isinstance(rec, dict):
+                            _send_admin_msg(cfg, chat_id, f"Approval <code>{html.escape(aid)}</code> not found.")
+                        else:
+                            p_obj = rec.get("post") if isinstance(rec.get("post"), dict) else {}
+                            pid = int(p_obj.get("id") or 0)
+                            if mode == "delivered":
+                                hist.add(pid, str(p_obj.get("md5") or ""))
+                                _sync_slot_approval_state(state, str(rec.get("slot_time") or ""))
+                                _send_admin_msg(cfg, chat_id, f"✅ Marked approval <code>{html.escape(aid)}</code> (post <code>{pid}</code>) as delivered and recorded in history.")
+                            elif mode == "retry":
+                                _sync_slot_approval_state(state, str(rec.get("slot_time") or ""))
+                                WAKE.set()
+                                _send_admin_msg(cfg, chat_id, f"🔁 Queued approval <code>{html.escape(aid)}</code> (post <code>{pid}</code>) for deliberate retry (note: may duplicate if Telegram already delivered it).")
+                            else:
+                                _sync_slot_approval_state(state, str(rec.get("slot_time") or ""))
+                                _send_admin_msg(cfg, chat_id, f"🗑 Discarded approval <code>{html.escape(aid)}</code> (post <code>{pid}</code>).")
+                elif cmd == "/clearuncertain":
+                    aps = state.get("approvals") or {}
+                    unc = sum(1 for v in aps.values() if isinstance(v, dict) and v.get("status") == "uncertain_delivery") if isinstance(aps, dict) else 0
+                    if not unc:
+                        _send_admin_msg(cfg, chat_id, "No uncertain-delivery approval records to clear.")
+                    else:
+                        _, kb = _create_confirm(state, "clearuncertain")
+                        _send_admin_msg(cfg, chat_id, f"⚠️ Discard <b>{unc}</b> uncertain-delivery approval record(s) without resending?", kb)
+                elif cmd == "/schedule":
+                    today = local_today()
+                    sent_today = _daily_posted_count(state, today)
+                    lim_txt = f"{sent_today}/{cfg.daily_limit}" if cfg.daily_limit > 0 else f"{sent_today} (unlimited)"
+                    qh_txt = f"{cfg.quiet_hours[0]//60:02d}:{cfg.quiet_hours[0]%60:02d}–{cfg.quiet_hours[1]//60:02d}:{cfg.quiet_hours[1]%60:02d}" if cfg.quiet_hours else "OFF"
+                    if cfg.schedule_slots:
+                        sched = state.get("scheduler_slots") or {}
+                        done_s = set(sched.get("done") or []) if sched.get("date") == today else set()
+                        skip_s = set(sched.get("skipped") or []) if sched.get("date") == today else set()
+                        rows = []
+                        for sl in cfg.schedule_slots:
+                            mark = "✅" if sl["time"] in done_s else ("⏭" if sl["time"] in skip_s else "⏳")
+                            cnt_s = sl["count"] or cfg.count
+                            rows.append(f"{mark} <code>{sl['time']}</code> — <b>{html.escape(sl['profile'])}</b> ({cnt_s} img)")
+                        body = "\n".join(rows)
+                    else:
+                        body = f"Interval mode: every <b>{cfg.interval}m</b> (next in <code>{_fmt_eta(max(0.0, float(SESSION_STATS.get('next_run') or 0.0) - time.time()))}</code>)"
+                    _send_admin_msg(
+                        cfg, chat_id,
+                        f"📅 <b>Schedule</b>\n\n{body}\n\nToday: <b>{lim_txt}</b> · Quiet hours: <b>{qh_txt}</b>"
+                    )
+                elif cmd == "/skip":
+                    if cfg.schedule_slots:
+                        today = local_today()
+                        sched = state.get("scheduler_slots") or {}
+                        done_s = set(sched.get("done") or []) | set(sched.get("skipped") or []) if sched.get("date") == today else set()
+                        nxt = next((sl for sl in cfg.schedule_slots if sl["time"] not in done_s), None)
+                        if nxt:
+                            _mark_schedule_slot(state, nxt["time"], kind="skipped", today=today)
+                            _send_admin_msg(cfg, chat_id, f"⏭ Skipped slot <code>{nxt['time']}</code> ({html.escape(nxt['profile'])}).")
+                        else:
+                            _send_admin_msg(cfg, chat_id, "No remaining scheduled slots to skip today.")
+                    else:
+                        state.set("skip_next_interval", True)
+                        _send_admin_msg(cfg, chat_id, "⏭ Will skip the next scheduled interval batch.")
                 elif cmd == "/pause":
                     state.set("paused", True)
                     _send_admin_msg(cfg, chat_id, "⏸ Scheduled posting <b>paused</b>. Send /resume to continue.")
@@ -3048,11 +5274,11 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                     _queue_action("backup", chat_id)
                 elif cmd == "/restore":
                     if args and args[0].lower() == "gist":
-                        _send_admin_msg(cfg, chat_id, "📥 Restoring from GitHub Gist...")
-                        _queue_action("restore_gist", chat_id)
+                        _, kb = _create_confirm(state, "restore_gist")
+                        _send_admin_msg(cfg, chat_id, "⚠️ Replace current local data/ with your GitHub Gist backup and restart?", kb)
                     elif isinstance(doc, dict) and doc.get("file_id"):
-                        _send_admin_msg(cfg, chat_id, "📥 Downloading & restoring backup .zip...")
-                        _queue_action("restore_zip", chat_id, {"file_id": str(doc["file_id"])})
+                        _, kb = _create_confirm(state, "restore_zip", {"file_id": str(doc["file_id"])})
+                        _send_admin_msg(cfg, chat_id, "⚠️ Replace current local data/ with this backup .zip and restart?", kb)
                     else:
                         _send_admin_msg(
                             cfg, chat_id,
@@ -3074,7 +5300,7 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                 STOP.wait(10)
 
 
-def _run_spotlight(cfg: Config, hist: History, char_query: str, count: int = 0) -> Tuple[bool, str]:
+def _run_spotlight(cfg: Config, hist: History, char_query: str, count: int = 0, state: Optional[State] = None) -> Tuple[int, str]:
     """Post a solo spotlight album for a requested character name or tag."""
     chars = apply_gender_overrides(cfg, get_characters(cfg))
     want = char_query.strip().lower()
@@ -3091,12 +5317,12 @@ def _run_spotlight(cfg: Config, hist: History, char_query: str, count: int = 0) 
     try:
         cfg.bday_count = count or cfg.count
         cfg.bday_message = f"✨ {label} Spotlight"
-        n = run_birthday(cfg, hist, label, info)
+        n = run_birthday(cfg, hist, label, info, state=state)
         if n:
             SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
             SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
-            return True, f"✅ Sent <b>{n}</b> image(s) for <b>{html.escape(label)}</b>."
-        return False, f"⚠️ No new matching images found for <b>{html.escape(label)}</b>."
+            return n, f"✅ Sent <b>{n}</b> image(s) for <b>{html.escape(label)}</b>."
+        return 0, f"⚠️ No new matching images found for <b>{html.escape(label)}</b>."
     finally:
         cfg.bday_count = orig_bday_count
         cfg.bday_message = orig_bday_msg
@@ -3112,32 +5338,62 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
         chat_id = str(payload.get("chat_id") or "")
         try:
             if action == "post":
+                rem_day = _daily_remaining(cfg, state)
+                if rem_day is not None and rem_day <= 0:
+                    if chat_id:
+                        _send_admin_msg(cfg, chat_id, f"⛔ Daily post limit ({cfg.daily_limit}) reached for today.")
+                    continue
                 char_q = str(payload.get("char") or "").strip()
                 cnt = int(payload.get("count") or 0)
+                want = cnt or cfg.count
+                if rem_day is not None:
+                    want = min(want, rem_day)
                 SESSION_STATS["busy"] = f"posting {char_q or 'batch'}..."
                 if char_q:
-                    _, msg = _run_spotlight(cfg, hist, char_q, cnt)
+                    n_sp, msg = _run_spotlight(cfg, hist, char_q, want, state=state)
+                    if n_sp:
+                        _bump_daily_posted(state, n_sp)
+                        record_analytics(state, "published", n_sp, profile="spotlight")
                     if chat_id:
                         _send_admin_msg(cfg, chat_id, msg)
                 else:
-                    n = run_once(cfg, hist, state=state)
+                    n = run_once(cfg, hist, state=state, count_override=want)
                     if n:
                         SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
                         SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
+                        _bump_daily_posted(state, n)
+                        pname, _ = get_active_profile(cfg, state)
+                        record_analytics(state, "published", n, profile=pname)
                     if chat_id:
                         _send_admin_msg(cfg, chat_id, f"✅ Posted <b>{n}</b> image(s)." if n else "⚠️ Nothing new to post.")
             elif action == "wallpaper":
+                rem_day = _daily_remaining(cfg, state)
+                if rem_day is not None and rem_day <= 0:
+                    if chat_id:
+                        _send_admin_msg(cfg, chat_id, f"⛔ Daily post limit ({cfg.daily_limit}) reached for today.")
+                    continue
                 kind = str(payload.get("kind") or cfg.wp_type)
+                ask = min(cfg.wp_count, rem_day) if rem_day is not None else cfg.wp_count
                 SESSION_STATS["busy"] = f"{kind} wallpaper..."
                 chars = apply_gender_overrides(cfg, get_characters(cfg))
-                n = run_wallpaper(cfg, hist, chars, kind)
+                n = run_wallpaper(cfg, hist, chars, kind, count_override=ask, state=state)
                 if n:
                     SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
+                    _bump_daily_posted(state, n)
+                    record_analytics(state, "wallpapers", n)
                 if chat_id:
                     _send_admin_msg(cfg, chat_id, f"🖼 Sent <b>{n}</b> {kind} wallpaper(s)." if n else f"⚠️ No {kind} wallpaper found.")
             elif action == "official":
+                rem_day = _daily_remaining(cfg, state)
+                if rem_day is not None and rem_day <= 0:
+                    if chat_id:
+                        _send_admin_msg(cfg, chat_id, f"⛔ Daily post limit ({cfg.daily_limit}) reached for today.")
+                    continue
                 SESSION_STATS["busy"] = "checking HoYoLAB..."
                 n = run_hoyolab_official(cfg, state)
+                if n:
+                    _bump_daily_posted(state, n)
+                    record_analytics(state, "official", n)
                 if chat_id:
                     _send_admin_msg(cfg, chat_id, f"✨ Posted <b>{n}</b> official HoYoLAB item(s)." if n else "✨ HoYoLAB checked — no new birthday/calendar/special posts.")
             elif action == "index":
@@ -3159,6 +5415,28 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                 last_update_check = _handle_self_update(cfg, last_update_check, force=True, reply_chat=chat_id)
             elif action == "restart":
                 restart_self()
+            elif action == "approve_post":
+                p_obj = payload.get("post") or {}
+                ctag = str(payload.get("char_tag") or "")
+                lbl = str(payload.get("label") or pretty_name(ctag))
+                SESSION_STATS["busy"] = f"publishing {lbl}..."
+                tmp_ap = cfg.data_dir / "tmp_ap"
+                shutil.rmtree(tmp_ap, ignore_errors=True)
+                tmp_ap.mkdir(parents=True, exist_ok=True)
+                try:
+                    var = choose_variant(cfg, p_obj) or (str(p_obj.get("large_file_url") or p_obj.get("file_url") or ""), str(p_obj.get("file_ext") or "jpg"))
+                    url, ext = var
+                    dest = tmp_ap / f"{int(p_obj.get('id') or 0)}.{ext}"
+                    download_file(cfg, url, dest, cfg.max_bytes)
+                    item = Picked(p_obj, lbl, dest, ext, ctag)
+                    n = send_batch(cfg, hist, [item])
+                    if n:
+                        SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
+                        SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
+                    if chat_id:
+                        _send_admin_msg(cfg, chat_id, f"✅ Published approved post <code>{item.pid}</code>." if n else f"⚠️ Failed to publish post <code>{item.pid}</code>.")
+                finally:
+                    shutil.rmtree(tmp_ap, ignore_errors=True)
             elif action == "backup":
                 SESSION_STATS["busy"] = "backing up..."
                 notes: List[str] = []
@@ -3245,24 +5523,134 @@ def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
     SESSION_STATS["next_run"] = next_run
     log(f"[INFO] loop started: {cfg.count} image(s) every {cfg.interval} min")
     last_update_check = time.time()
+    def _drain_approved_queue() -> int:
+        """Drain durable approved_post AND retryable ordinary post items via DeliveryEngine (R4-01, R3-06)."""
+        if state is None:
+            return 0
+        qm = ContentQueue(state)
+        engine = DeliveryEngine(cfg, hist, qm)
+        sent_q = 0
+        tmp_ap = cfg.data_dir / "tmp_ap"
+        for q_kind in ("approved_post", "post"):
+            while not STOP.is_set():
+                rem_day = _daily_remaining(cfg, state)
+                if rem_day is not None and rem_day <= 0:
+                    break
+                q_item = qm.claim_next(kind=q_kind)
+                if not q_item:
+                    break
+                shutil.rmtree(tmp_ap, ignore_errors=True)
+                tmp_ap.mkdir(parents=True, exist_ok=True)
+                try:
+                    ok = bool(engine.deliver_post_item(q_item, tmp_ap).get("ok"))
+                    if ok:
+                        sent_q += 1
+                        SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + 1
+                        SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
+                        _bump_daily_posted(state, 1)
+                        record_analytics(state, "published", 1, profile="approved" if q_kind == "approved_post" else "retry")
+                        # Reconcile retried scheduled post with its originating slot progress (R6-02)
+                        s_time = str(q_item.get("slot_time") or "")
+                        s_date = str(q_item.get("slot_date") or "")
+                        if q_kind == "post" and s_time and s_date == local_today():
+                            _record_schedule_slot_progress(
+                                state, s_time, int(q_item.get("slot_requested") or cfg.count), 1, today=s_date
+                            )
+                    n_chat = str(q_item.get("notify_chat_id") or "")
+                    if n_chat:
+                        _send_admin_msg(cfg, n_chat, f"✅ Published approved post <code>{q_item.get('post_id')}</code>." if ok else f"⚠️ Failed to publish post <code>{q_item.get('post_id')}</code> (queued for retry).")
+                finally:
+                    shutil.rmtree(tmp_ap, ignore_errors=True)
+        return sent_q
+
     while not STOP.is_set():
+        if state is not None and not STOP.is_set():
+            _drain_approved_queue()
         paused = bool(state.get("paused", False)) if state is not None else False
-        if not paused:
-            SESSION_STATS["busy"] = "posting batch..."
-            try:
-                n = run_once(cfg, hist, state=state)
-                if n:
-                    SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
-                    SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
-                _Health.status_text = f"last run {time.strftime('%Y-%m-%d %H:%M:%S')}: {n} sent"
-            except Exception as exc:                       # never let the loop die
-                SESSION_STATS["errors"] = int(SESSION_STATS["errors"]) + 1
-                log(f"[ERROR] batch failed: {exc}")
-            finally:
-                SESSION_STATS["busy"] = ""
+        quiet = in_quiet_hours(cfg.quiet_hours)
+        rem_today = _daily_remaining(cfg, state)
+        at_limit = (rem_today is not None and rem_today <= 0)
+        if not paused and not quiet and not at_limit:
+            jm = JobManager(state) if state is not None else None
+            if cfg.schedule_slots and state is not None:
+                due_slot = _due_schedule_slot(cfg, state)
+                if due_slot:
+                    req_cnt = int(due_slot.get("requested") or due_slot.get("count") or cfg.count)
+                    want_cnt = int(due_slot.get("remaining") or req_cnt)
+                    if rem_today is not None:
+                        want_cnt = min(want_cnt, rem_today)
+                    SESSION_STATS["busy"] = f"slot {due_slot['time']} ({due_slot['profile']})..."
+                    job_rec = jm.enqueue("PUBLISH", {"slot": due_slot["time"], "profile": due_slot["profile"], "count": want_cnt}, dedupe_key=f"slot:{local_today()}:{due_slot['time']}") if jm else None
+                    claimed_job = jm.claim(job_rec["id"]) if (jm and job_rec) else None
+                    if jm and job_rec and claimed_job is None:
+                        log(f"[INFO] skipping slot {due_slot['time']} job {job_rec['id']} (not claimable / in backoff)")
+                        SESSION_STATS["busy"] = ""
+                    else:
+                        try:
+                            n = run_once(
+                                cfg, hist, state=state,
+                                profile_override=due_slot["profile"],
+                                count_override=want_cnt,
+                                slot_time=due_slot["time"],
+                            )
+                            if n:
+                                SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
+                                SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
+                                _bump_daily_posted(state, n)
+                                prog = _record_schedule_slot_progress(state, due_slot["time"], req_cnt, n)
+                                record_analytics(state, "published", n, profile=due_slot["profile"])
+                                if prog.get("status") != "done":
+                                    log(f"[WARN] slot {due_slot['time']} partially delivered ({prog['delivered']}/{prog['requested']}); {prog['remaining']} remaining")
+                            if jm and claimed_job:
+                                jm.complete(claimed_job["id"])
+                            _Health.status_text = f"last slot {due_slot['time']}: {n} sent"
+                        except Exception as exc:
+                            SESSION_STATS["errors"] = int(SESSION_STATS["errors"]) + 1
+                            log(f"[ERROR] slot {due_slot['time']} failed: {exc}")
+                            if jm and claimed_job:
+                                jm.fail(claimed_job["id"], str(exc))
+                        finally:
+                            SESSION_STATS["busy"] = ""
+            elif state is not None and state.get("skip_next_interval"):
+                state.set("skip_next_interval", False)
+                log("[INFO] skipped scheduled interval batch (/skip)")
+            else:
+                SESSION_STATS["busy"] = "posting batch..."
+                want_cnt = min(cfg.count, rem_today) if rem_today is not None else cfg.count
+                job_rec = jm.enqueue("PUBLISH", {"mode": "interval", "count": want_cnt}) if jm else None
+                claimed_job = jm.claim(job_rec["id"]) if (jm and job_rec) else None
+                if jm and job_rec and claimed_job is None:
+                    log(f"[INFO] skipping interval job {job_rec['id']} (not claimable / in backoff)")
+                    SESSION_STATS["busy"] = ""
+                else:
+                    try:
+                        n = run_once(cfg, hist, state=state, count_override=want_cnt)
+                        if n:
+                            SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
+                            SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
+                            if state is not None:
+                                _bump_daily_posted(state, n)
+                                pname, _ = get_active_profile(cfg, state)
+                                record_analytics(state, "published", n, profile=pname)
+                        if jm and claimed_job:
+                            jm.complete(claimed_job["id"])
+                        _Health.status_text = f"last run {time.strftime('%Y-%m-%d %H:%M:%S')}: {n} sent"
+                    except Exception as exc:                       # never let the loop die
+                        SESSION_STATS["errors"] = int(SESSION_STATS["errors"]) + 1
+                        log(f"[ERROR] batch failed: {exc}")
+                        if jm and claimed_job:
+                            jm.fail(claimed_job["id"], str(exc))
+                        if state is not None:
+                            record_analytics(state, "failed", 1)
+                            consec = int((state.get("monitoring") or {}).get("consecutive_failures") or 0)
+                            if consec >= 3:
+                                notify_admin_alert(cfg, state, "batch_fail", f"{consec} consecutive batch failures. Last error: <code>{html.escape(str(exc)[:200])}</code>")
+                    finally:
+                        SESSION_STATS["busy"] = ""
             if state is not None and not STOP.is_set():
                 run_extras(cfg, hist, state)
         if state is not None and not STOP.is_set():
+            _drain_approved_queue()
             last_update_check = _drain_admin_actions(cfg, hist, state, last_update_check)
         if not STOP.is_set():
             last_update_check = _handle_self_update(cfg, last_update_check, force=False)
@@ -3281,10 +5669,15 @@ def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
             if STOP.is_set():
                 break
             if state is not None:
+                _drain_approved_queue()
                 last_update_check = _drain_admin_actions(cfg, hist, state, last_update_check)
             last_update_check = _handle_self_update(cfg, last_update_check, force=False)
             paused = bool(state.get("paused", False)) if state is not None else False
             if state is not None and not paused and not STOP.is_set() and time.time() < next_run - 1:
+                if cfg.schedule_slots and not in_quiet_hours(cfg.quiet_hours):
+                    if not (cfg.daily_limit > 0 and _daily_posted_count(state) >= cfg.daily_limit):
+                        if _due_schedule_slot(cfg, state) is not None:
+                            break  # wake outer loop immediately to run the due slot
                 run_extras(cfg, hist, state, tick=True)
 
 
@@ -3304,7 +5697,7 @@ def main() -> int:
     mode.add_argument("--wallpaper", choices=("pc", "mobile"), help="send one wallpaper drop now and exit")
     mode.add_argument("--birthday", metavar="NAME", help="post that character's birthday spotlight now and exit")
     mode.add_argument("--post-index", action="store_true", help="publish/refresh the character index posts and exit")
-    mode.add_argument("--check-official", action="store_true", help="check HoYoLAB now for official birthday/calendar posts and exit")
+    mode.add_argument("--check-official", action="store_true", help="check HoYoLAB for official birthday/calendar posts, publish any new items, and exit")
     args = ap.parse_args()
     if not any((args.once, args.loop, args.check, args.dry_run, args.wallpaper, args.post_index, args.birthday, args.check_official)) \
             and (os.environ.get("RUN_MODE") or "").strip().lower() == "loop":
@@ -3331,8 +5724,11 @@ def main() -> int:
         cfg.check_telegram()
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     maybe_auto_restore_gist(cfg)
-    hist = History(cfg.data_dir / "history.json")
+    hist = History(cfg.data_dir / "history.json", max_entries=cfg.max_history)
     state = State(cfg.data_dir / "state.json")
+    migrate_state(state)
+    JobManager(state).recover_stale_jobs()
+    ContentQueue(state).recover_stale_items()
     if args.wallpaper:
         n = run_wallpaper(cfg, hist, apply_gender_overrides(cfg, get_characters(cfg)), args.wallpaper)
         return 0 if n else 1
@@ -3344,7 +5740,7 @@ def main() -> int:
         if not label:
             log(f"[FAIL] no character matches '{args.birthday}'")
             return 1
-        return 0 if run_birthday(cfg, hist, label, chars[label]) else 1
+        return 0 if run_birthday(cfg, hist, label, chars[label], state=state) else 1
     if args.post_index:
         update_index(cfg, state, apply_gender_overrides(cfg, get_characters(cfg)))
         return 0
