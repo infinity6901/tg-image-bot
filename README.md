@@ -15,18 +15,14 @@ Each batch is **one album with one hashtag caption**, from **different character
    Private channels need the numeric chat id (`-100...`); public ones can use `@channelname`.
 3. In the repo: Settings → Secrets and variables → Actions → **Secrets**:
    `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
-4. Actions tab → **hourly-post** → **Run workflow** to test. After that it runs by itself.
+4. The bundled `hourly-post` workflow is currently disabled in repository settings. If you enable it, review its schedule first: the checked-in cron is every 12 minutes. Manual dispatch runs a **live post**, not a dry run. Use `python danbooru_tg_bot.py --dry-run` locally for a safe test.
 
-The workflow keeps its history (`data/history.json`, what was already sent) in the **Actions cache**: restored at the
-start of every run, saved at the end. Nothing is committed to the repo, so there is no commit noise and `data/` stays in
-`.gitignore`. GitHub deletes a cache that goes 7 days unused, which hourly runs prevent; if the bot is paused for over a
-week, the history starts fresh. A step at the end keeps only the newest 3 caches. On a private repo this uses your
-included Actions minutes (see [limits](#other-controls)); public repos are free.
+When enabled, the workflow restores and saves posting history (`data/history.json`) through the **Actions cache**; it does not commit `data/` to the repository. GitHub may remove an unused cache after 7 days, so a long pause can reset history. A final step keeps only the newest three caches. The checked-in cron is `*/12 * * * *` (five scheduled runs per hour), not hourly. Change the cron before enabling if you want a different cadence. On a private repo, runs use included Actions minutes (see [Other controls](#other-controls)); public repos are free.
 
 ## Settings you can change (GitHub Variables)
 
 Settings → Secrets and variables → Actions → **Variables** → New repository variable.
-Unset or empty means the default. Changes apply on the next run, no code edits needed.
+Unset or empty means the default. Changes apply on the next run, no code edits needed. The workflow passes only the variables listed in its `env:` block; advanced settings documented below are available in `.env` or server environment variables unless the workflow is updated to pass them.
 
 This is the short version. **Every setting in every state (unset, empty, valid, invalid, out of range) is in the
 [Complete settings reference](#complete-settings-reference) at the bottom.**
@@ -97,19 +93,42 @@ CHARACTER_TAGS = hu tao=hutao_(genshin_impact); lumine=lumine_(genshin_impact)|t
 | `DANBOORU_LOGIN` | no | Your Danbooru **username**. Only needed if Danbooru blocks or rate-limits GitHub's servers. |
 | `DANBOORU_API_KEY` | no | Danbooru profile → API Keys. Use together with `DANBOORU_LOGIN`. |
 
+## Scheduling, profiles and approvals
+
+The current bot supports persistent scheduled slots, content profiles, a global daily posting cap, and optional manual approval. These controls are available through `.env` or server environment variables. The checked-in GitHub Actions workflow does not currently pass these variables to the script.
+
+| Setting | Example | What it does |
+|---|---|---|
+| `SCHEDULE_SLOTS` | `08:00=genshin:5,13:00=characters:3,21:30=highres` | Runs a named profile at each local time; `:count` is optional. Duplicate times are ignored. |
+| `QUIET_HOURS` | `23:30-07:00` | Suppresses scheduled posting during this local-time interval; overnight ranges work. Leave empty to disable. |
+| `MISSED_SLOT_POLICY` | `skip` | What to do with slots already missed after startup: `skip`, `latest`, or `catchup`. |
+| `DAILY_POST_LIMIT` | `20` | Global maximum posts per local day across supported posting paths. `0` means unlimited. |
+| `ACTIVE_PROFILE` | `genshin` | Default profile outside an explicit schedule slot. Built-ins include `genshin`, `characters`, `landscapes`, and `highres`. |
+| `APPROVAL_MODE` | `manual` | `auto` publishes normally; `manual` sends previews to configured admins for approval. Requires `ADMIN_USER_ID`. |
+
+With `APPROVAL_MODE=manual`, admins can use `/approvals` to inspect previews, `/reconcile <id> delivered|retry|discard` to resolve an uncertain preview, and `/clearuncertain` to discard unresolved entries. Queue controls include `/queue`, `/retry`, `/retry uncertain`, and `/clearqueue`.
+
+### Admin dashboard, HoYoLAB and backups
+
+Set `ADMIN_USER_ID` to one or more numeric admin IDs to enable the private-DM dashboard. It includes `/start`, `/status`, `/stats`, `/schedule`, `/pause`, `/resume`, `/profiles`, `/setprofile`, `/config`, `/logs`, `/post`, `/wallpaper`, `/official`, `/backup`, and `/restore`.
+
+HoYoLAB checks run in `--loop` mode. `HOYOLAB_OFFICIAL=1` enables the official feed; `HOYOLAB_BIRTHDAYS`, `HOYOLAB_CALENDARS`, `HOYOLAB_SPECIALS`, and `HOYOLAB_WALLPAPERS` control post types. `HOYOLAB_INTERVAL_MINUTES` sets the polling interval.
+
+Optional Gist backups use `BACKUP_GIST_ID` and a GitHub token with the `gist` scope in `GITHUB_TOKEN`. `BACKUP_INTERVAL_HOURS` controls automatic backup frequency in loop mode; `/backup` and `/restore` are also available to admins. `BACKUP_CHAT_ID` can select a chat for backup ZIP delivery.
+
 ## Other controls
 
 | I want to... | Do this |
 |---|---|
-| Change how often it posts | Edit the `cron:` line in `.github/workflows/hourly.yml`. Hourly `"7 * * * *"`, every 2 hours `"7 */2 * * *"`, every 30 min `"*/30 * * * *"`. GitHub's minimum is 5 minutes and runs may start a few minutes late. |
-| Post right now | Actions tab → hourly-post → Run workflow. |
+| Change how often it posts | When enabled, edit the `cron:` line in `.github/workflows/hourly.yml`. The checked-in value is `*/12 * * * *` (every 12 minutes). Examples: hourly `"7 * * * *"`, every 2 hours `"7 */2 * * *"`, every 30 minutes `"*/30 * * * *"`. GitHub can start scheduled runs a few minutes late. |
+| Enable scheduled posting | The workflow is currently disabled in repository settings. Enable `hourly-post` in the Actions tab only after confirming the cron and destination. |
+| Post right now | Manual workflow dispatch runs `--once` and posts live. Use local `python danbooru_tg_bot.py --dry-run` to test without sending. |
 | Pause / resume | Actions tab → hourly-post → "⋯" menu → Disable / Enable workflow. |
 | Allow repeats again | Delete `data/history.json` from the repo. |
 | Refresh the character list and gender cache | Delete `data/characters.json`. It rebuilds on the next run (and refreshes itself weekly). |
 | Check the setup | Run locally: `python danbooru_tg_bot.py --check` (verifies the token, channel admin rights and Danbooru access). |
 
-`INTERVAL_MINUTES` is **not** used on GitHub Actions. It only applies to `--loop` on a server;
-with `--once` the scheduler decides how often the script runs.
+`INTERVAL_MINUTES` is **not** used by the GitHub Actions workflow. It applies to `--loop` on a server. The Actions cron controls how often `--once` runs; each run can publish a batch.
 
 ## Running it on a server instead
 
@@ -211,7 +230,12 @@ Every setting the bot reads, what its default is, what it accepts, and what happ
 | `RUN_MODE` | empty (one batch, then exit) | `loop` | Only `loop` is recognised, and only when no flag (`--once`, `--loop`, ...) is on the command line. Anything else is ignored. Needed on hosts whose start command you can't edit. |
 | `INTERVAL_MINUTES` | `60` | `1` to `1440` | Clamped. Only used in loop mode. On GitHub Actions the `cron:` line decides instead. |
 | `IMAGES_PER_RUN` | `5` | `1` to `10` (Telegram's album limit) | Clamped. If fewer characters or posts qualify, a smaller batch is sent. |
-| `TZ` | the server's zone, usually UTC | A zone name like `Asia/Kolkata` | An invalid name silently means UTC. Affects log times and the wallpaper and birthday hours. Best set as a real environment variable, but `.env` works too. |
+| `GENDER_MAX_STREAK` | `2` | `0` to `100` | In random-gender mode, avoid more than this many consecutive batches of the same gender. `0` disables the cap. |
+| `TZ` | the server's zone, usually UTC | A zone name like `Asia/Kolkata` | An invalid name silently means UTC. Affects log times and wallpaper, birthday, and scheduled-slot times. Best set as a real environment variable, but `.env` works too. |
+| `SCHEDULE_SLOTS` | empty | Comma, semicolon, or newline-separated `HH:MM=profile[:count]` entries, e.g. `08:00=genshin:5,13:00=characters:3` | Times must be unique and valid. Slots use local time. An omitted/invalid count uses the normal batch count. |
+| `QUIET_HOURS` | empty (off) | `HH:MM-HH:MM`, e.g. `23:30-07:00` | Local-time posting pause; overnight ranges are supported. Invalid/equal endpoints disable it. |
+| `MISSED_SLOT_POLICY` | `skip` | `skip`, `latest`, `catchup` | Controls past slots when the scheduler initializes for a day. Invalid values become `skip`. |
+| `DAILY_POST_LIMIT` | `0` (unlimited) | `0` to `500` | Global daily posting cap. |
 | `PORT` | unset | `1` to `65535` | Unset, `0` or not a number: no web page. If set, the bot serves a tiny "ok" page there (for hosts that need an open port or an uptime pinger). Most hosts set it for you. |
 | `DATA_DIR` | `data` next to the script | A folder path | Holds `history.json` (what was sent, so nothing repeats), `characters.json` (cache), `state.json` (daily-post markers) and `tmp/` (images, deleted after every batch). Use an **absolute path** on hosts, since relative paths depend on where the process starts. It must be on storage that survives restarts, or images can repeat. |
 
@@ -219,9 +243,12 @@ Every setting the bot reads, what its default is, what it accepts, and what happ
 
 | Setting | Default | Valid values | Other states and notes |
 |---|---|---|---|
+| `ACTIVE_PROFILE` | `genshin` | Built-in profile name such as `genshin`, `characters`, `landscapes`, or `highres` | Sets the default profile. Schedule slots can select a profile; admins can use `/profiles` and `/setprofile`. |
+| `APPROVAL_MODE` | `auto` | `auto`, `manual` | `manual` sends each candidate as an admin preview; set `ADMIN_USER_ID` to enable the dashboard and approval actions. |
 | `RATING` | `g` | `g`, `s`, `q`, `e`; a list like `g,s` or `g s`; words `safe`/`sfw`/`general`/`sensitive`/`questionable`/`explicit`; or `any` / `all` | Unset or empty: `g` (safe). Nothing valid (a typo): warning and `g`. `any` is the only way to allow every rating. |
 | `SEND_AS` | `photo` | `photo`, `document` | Other: `photo`. `photo` = compressed preview (max 10 MB, best album grid). `document` = the original file, uncompressed, bigger and shown as files. |
 | `GENDER` | `random` | `random`, `female`, `male`, `any` | Other: `random`. `random`: each batch is all-female **or** all-male. `female` / `male`: always that gender. `any`: mixed. It applies to the **character**, so gender-bent art of a character is still allowed. If fewer than `IMAGES_PER_RUN` characters have the chosen gender, it falls back to `any`. |
+| `FEMALE_CHANCE` / `MALE_CHANCE` | `65` / unset | `0` to `100` | In `GENDER=random`, set the chance of female batches. `FEMALE_CHANCE` takes precedence; otherwise `MALE_CHANCE` is converted to the equivalent female chance. |
 | `GENDER_OVERRIDES` | empty | `kachina=female, xiao=male` (separate with `,` `;` or new lines) | Entries whose value isn't `male` or `female` are ignored. A name that matches no character logs a warning. Fixes wrong guesses without touching the cache. |
 | `MIN_SCORE` | `5` | Whole number, `-1000` or more | Not a number: `5`. Posts scoring below it are skipped. Try `30` for better art. |
 | `MIN_POSTS` | `500` | Whole number, `0` or more | Not a number: `500`. Characters with fewer Danbooru posts are skipped (the log lists them). Lower it to include rarer characters. Changing it rebuilds the character cache. |
@@ -277,6 +304,30 @@ On a character's in-game birthday the bot posts a solo spotlight album, for char
 | `BIRTHDAY_IMAGES` | `5` | `1` to `10` | Clamped. |
 | `BIRTHDAY_MESSAGE` | `🎂 Happy Birthday, {name}! 🎉` | First line of the birthday album caption. `{name}` and `{date}` (e.g. `November 30`) are filled in. |
 
+### HoYoLAB official posts (loop mode)
+
+| Setting | Default | What it controls |
+|---|---|---|
+| `HOYOLAB_OFFICIAL` | `1` | Master switch for official HoYoLAB feed checks. |
+| `HOYOLAB_BIRTHDAYS` | `1` | Official birthday art and quote cards. |
+| `HOYOLAB_CALENDARS` | `1` | Monthly calendar wallpapers. |
+| `HOYOLAB_SPECIALS` | `1` | Holiday and event artwork. |
+| `HOYOLAB_WALLPAPERS` | `1` | Official wallpaper series packs. |
+| `HOYOLAB_UID` | `1015537` | HoYoLAB account UID to monitor. |
+| `HOYOLAB_INTERVAL_MINUTES` | `60` | Poll interval in loop mode; minimum 5 minutes. |
+
+### Admin dashboard and backups
+
+| Setting | Default | What it controls |
+|---|---|---|
+| `ADMIN_USER_ID` | empty | Comma-separated numeric Telegram user IDs allowed to use the private admin dashboard. |
+| `BACKUP_GIST_ID` | empty | Private GitHub Gist used for backup/restore. |
+| `GITHUB_TOKEN` | empty | GitHub token with Gist scope; keep it secret. |
+| `BACKUP_GIST_FILE` | `bot_backup.json` | Filename used inside the Gist. |
+| `BACKUP_INTERVAL_HOURS` | `12` | Automatic backup interval in loop mode. |
+| `BACKUP_CHAT_ID` | empty | Optional destination for backup ZIP delivery; otherwise sent to an admin. |
+| `MAX_HISTORY` | `50000` | Maximum saved post IDs and hashes before old entries are trimmed. |
+
 ### Index posts (loop mode, or `--post-index`)
 
 Pinned-style "Female / Male / Other" posts listing the character hashtags, kept up to date when the character list changes.
@@ -327,3 +378,5 @@ The bundled GitHub Actions workflow passes through only: `TELEGRAM_BOT_TOKEN`, `
 - **`data/` on a disk that gets wiped.** History is lost and images can repeat. Use persistent storage for `DATA_DIR`.
 
 `python danbooru_tg_bot.py --birthday NAME` posts that character's birthday spotlight right now (e.g. `--birthday kaeya`), handy for testing or catching up a missed one.
+
+
