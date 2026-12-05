@@ -8365,7 +8365,15 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                                     chosen, hdr = ms_l, "🐾 Mascot"
                                 else:
                                     chosen, hdr = u_l, "❓ Unknown"
-                                body = ", ".join(html.escape(x) for x in chosen[:80]) + (f" ... (+{len(chosen) - 80})" if len(chosen) > 80 else "")
+                                body_parts: List[str] = []
+                                used_len = 0
+                                for nm in chosen:                       # fit as many names as one Telegram message allows
+                                    piece = html.escape(nm)
+                                    if used_len + len(piece) + 2 > 3400:
+                                        break
+                                    body_parts.append(piece)
+                                    used_len += len(piece) + 2
+                                body = ", ".join(body_parts) + (f" ... (+{len(chosen) - len(body_parts)})" if len(body_parts) < len(chosen) else "")
                                 _send_admin_msg(cfg, chat_id, f"{hdr} <b>Pool ({len(chosen)})</b>\n\n{body or '<i>(none)</i>'}")
                             elif args:
                                 q = " ".join(args).strip().lower()
