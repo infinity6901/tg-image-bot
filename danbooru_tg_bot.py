@@ -2549,6 +2549,9 @@ def _characters_cache_key(cfg: Config) -> dict:
     }
 
 
+_LAST_CHAR_BUILD: Dict[str, int] = {}
+
+
 def get_characters(cfg: Config) -> Dict[str, dict]:
     """{label: {'tags': [...], 'gender': 'female'|'male'|'unknown'}}, validated live, cached 7 days."""
     cache = cfg.data_dir / "characters.json"
@@ -2592,11 +2595,13 @@ def get_characters(cfg: Config) -> Dict[str, dict]:
 
     chars: Dict[str, dict] = {}
     dropped: List[str] = []
+    _LAST_CHAR_BUILD.update({"wanted": len(groups), "validated": len(counts), "only_chars": len(cfg.only_chars)})
     for label, tags in groups.items():
         ok = [t for t in tags if counts.get(t, 0) >= cfg.min_posts]
         dropped += [t for t in tags if t not in ok]
         if ok:
             chars[label] = {"tags": ok, "gender": "unknown"}
+    _LAST_CHAR_BUILD["dropped"] = len(dropped)
     if dropped:
         log(f"[INFO] skipped {len(dropped)} tag(s) with no/too few posts: {', '.join(dropped[:12])}"
             f"{' ...' if len(dropped) > 12 else ''}")
@@ -8948,8 +8953,15 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                 m_c = sum(1 for v in chars.values() if v.get("gender") == "male")
                 ms_c = sum(1 for v in chars.values() if v.get("gender") == "mascot")
                 ms_part = f" / <b>{ms_c}🐾</b>" if ms_c else ""
+                why = ""
+                b = _LAST_CHAR_BUILD
+                if b.get("only_chars"):
+                    why = f"\n⚠️ <code>CHARACTERS</code> is set ({b['only_chars']} name(s)), so only those are used. Clear it with <code>/set characters none</code>."
+                elif b.get("wanted") and len(chars) < b["wanted"] * 0.5:
+                    why = (f"\n⚠️ Of {b['wanted']} candidates, {b.get('dropped', 0)} tag(s) were dropped (fewer than "
+                           f"<code>MIN_POSTS={cfg.min_posts}</code> posts, or Danbooru returned no count; {b.get('validated', 0)} counts received). Check the log.")
                 if chat_id:
-                    _send_admin_msg(cfg, chat_id, f"🧹 Character cache rebuilt: <b>{len(chars)}</b> total (<b>{f_c}F / {m_c}M</b>{ms_part}).")
+                    _send_admin_msg(cfg, chat_id, f"🧹 Character cache rebuilt: <b>{len(chars)}</b> total (<b>{f_c}F / {m_c}M</b>{ms_part}).{why}")
             elif action == "update":
                 SESSION_STATS["busy"] = "updating..."
                 last_update_check = _handle_self_update(cfg, last_update_check, force=True, reply_chat=chat_id)
