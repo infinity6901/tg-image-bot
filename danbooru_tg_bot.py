@@ -191,7 +191,7 @@ BUILTIN_ALIASES: Dict[str, List[str]] = {
     "arataki itto": ["arataki_itto"], "shikanoin heizou": ["shikanoin_heizou"],
     "kujou sara": ["kujou_sara"], "kuki shinobu": ["kuki_shinobu"],
     "yumemizuki mizuki": ["yumemizuki_mizuki"],
-    "tsaritsa": ["anastasya_(genshin_impact)", "tsaritsa_(genshin_impact)"],
+    "tsaritsa": ["anastasya_feodorovna_snezhnaya", "tsaritsa_(genshin_impact)"],
     "capitano": ["il_capitano_(genshin_impact)", "capitano_(genshin_impact)"],
     "kokomi": ["sangonomiya_kokomi"], "ayaka": ["kamisato_ayaka"], "kazuha": ["kaedehara_kazuha"],
     "raiden": ["raiden_shogun"], "ei": ["raiden_shogun"],
