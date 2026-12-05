@@ -243,9 +243,7 @@ If the host does not allow custom arguments, set `RUN_MODE=loop` and launch the 
 
 - `danbooru_tg_bot.py` — the main bot, scheduler, admin dashboard, and publisher.
 - `sauce_lookup.py` — the optional SauceNAO/trace.moe search engine and cache.
+- `tests/test_sauce_lookup.py` — unit tests for the reverse-search module (`python3 -m unittest discover -s tests`).
 - `.env.example` — full configuration template with defaults and explanations.
 - `.gitignore` — excludes secrets, runtime state, and temporary files.
 
-## GitHub Actions (optional)
-
-The repo includes `.github/workflows/hourly.yml` (`hourly-post`), which runs `python danbooru_tg_bot.py --once` on a schedule. It is currently disabled in repository settings; enable it only after reviewing the cron (checked in as every 12 minutes). Manual dispatch posts live, not a dry run. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` under Settings → Secrets and variables → Actions → Secrets. Posting history (`data/history.json`) is kept in the Actions cache, not committed, and GitHub may drop an unused cache after 7 days. The workflow passes only the variables listed in its `env:` block; settings added since then (Gelbooru credentials, `MASCOT_TAGS`, etc.) need to be added there before they take effect on Actions.
