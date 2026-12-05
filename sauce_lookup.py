@@ -236,7 +236,7 @@ _ERR_PUBLIC_URL = "Only public http(s) image URLs are allowed."
 
 
 # ---------------------------------------------------------------------------
-# Self-Update (modeled after universal_danbooru_bot.py)
+# Self-Update (modeled after danbooru_tg_bot.py)
 # ---------------------------------------------------------------------------
 
 

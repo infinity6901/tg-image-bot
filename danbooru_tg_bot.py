@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""
-universal_danbooru_bot.py — Universal Danbooru -> Telegram poster (low-resource edition)
+danbooru_tg_bot.py — Universal Danbooru -> Telegram poster (low-resource edition)
 ========================================================================================
 
 Configure any anime, game, series, character list, or tag theme via .env:
@@ -94,7 +94,7 @@ Setup
      SELF_UPDATE=0                # 1 = on start (and every SELF_UPDATE_HOURS) download the newest script
                                   # from GitHub, replace this file and restart. For hosts without git.
      SELF_UPDATE_HOURS=6          # how often --loop re-checks for a new version (0 = only at start)
-     SELF_UPDATE_URL=             # default: raw script on infinity6901/tg-universal-image-bot main
+     SELF_UPDATE_URL=             # default: raw script on infinity6901/tg-image-bot main
      SELF_UPDATE_SHA256=          # optional SHA-256 pin; blank disables digest verification
      ADMIN_USER_ID=               # your numeric Telegram user id (or comma list) to enable the interactive
                                   # admin DM dashboard (/start, /status, /post, /pause, /set, /fav, /logs, /update)
@@ -112,13 +112,13 @@ Setup
 
 Run
 ---
-  python universal_danbooru_bot.py --check      # verify token, chat access and Danbooru reachability
-  python universal_danbooru_bot.py --dry-run    # pick + download, but do not send or record anything
-  python universal_danbooru_bot.py --once       # one batch now, then exit  (use with cron / schedulers)
-  python universal_danbooru_bot.py --loop       # run forever, one batch every INTERVAL_MINUTES
-  python universal_danbooru_bot.py --wallpaper pc|mobile   # send one wallpaper drop now and exit
-  python universal_danbooru_bot.py --post-index     # publish / refresh the character index posts and exit
-  python universal_danbooru_bot.py --check-official # check HoYoLAB now for official birthday/calendar posts
+  python danbooru_tg_bot.py --check      # verify token, chat access and Danbooru reachability
+  python danbooru_tg_bot.py --dry-run    # pick + download, but do not send or record anything
+  python danbooru_tg_bot.py --once       # one batch now, then exit  (use with cron / schedulers)
+  python danbooru_tg_bot.py --loop       # run forever, one batch every INTERVAL_MINUTES
+  python danbooru_tg_bot.py --wallpaper pc|mobile   # send one wallpaper drop now and exit
+  python danbooru_tg_bot.py --post-index     # publish / refresh the character index posts and exit
+  python danbooru_tg_bot.py --check-official # check HoYoLAB now for official birthday/calendar posts
 
 INTERVAL_MINUTES only matters for --loop. With --once the *scheduler* (cron, GitHub Actions'
 `schedule:` line, ...) decides how often the script runs.
@@ -4989,7 +4989,7 @@ class _Health(BaseHTTPRequestHandler):
         pass
 
 
-SELF_UPDATE_URL_DEFAULT = "https://raw.githubusercontent.com/infinity6901/tg-universal-image-bot/main/universal_danbooru_bot.py"
+SELF_UPDATE_URL_DEFAULT = "https://raw.githubusercontent.com/infinity6901/tg-image-bot/main/danbooru_tg_bot.py"
 
 
 def _env_on(name: str) -> bool:
