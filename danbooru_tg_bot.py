@@ -914,6 +914,8 @@ class Config:
         self.pixiv_refresh_token = (e("PIXIV_REFRESH_TOKEN") or "").strip()
         self.pixiv_min_bookmarks = env_int("PIXIV_MIN_BOOKMARKS", 200, 0, 10 ** 7)
         self.pixiv_allow_ai = (e("PIXIV_ALLOW_AI") or "0").strip().lower() in ("1", "true", "yes", "on")
+        self.pixiv_albums = (e("PIXIV_ALBUMS") or "1").strip().lower() not in ("0", "false", "no", "off")
+        self.pixiv_album_max = env_int("PIXIV_ALBUM_MAX", 4, 2, 10)
         self.pixiv_tag_map = parse_pixiv_tag_map(e("PIXIV_TAG_MAP") or "")
         self.sources = parse_sources_list(e("SOURCES") or "danbooru") or ["danbooru"]
         self.wp_sources = parse_sources_list(e("WALLPAPER_SOURCES") or "")
@@ -3395,6 +3397,12 @@ def _fetch_pixiv_posts(cfg: Config, query_tag: str, narrow: str = "") -> List[di
             orig = str((pages[0].get("image_urls") or {}).get("original") or "")
         large = str(iu.get("large") or iu.get("medium") or orig)
         furl = orig or large
+        page_rows: List[dict] = []
+        for pg in pages:
+            piu = pg.get("image_urls") if isinstance(pg, dict) and isinstance(pg.get("image_urls"), dict) else {}
+            if piu.get("original") or piu.get("large"):
+                page_rows.append({"url": str(piu.get("original") or piu.get("large")),
+                                  "large": str(piu.get("large") or piu.get("medium") or piu.get("original"))})
         ext = Path(urllib.parse.urlparse(furl).path).suffix.lstrip(".").lower() or "jpg"
         user = r.get("user") if isinstance(r.get("user"), dict) else {}
         tag_string, _ = _pixiv_synth_tags(r)
@@ -3419,7 +3427,34 @@ def _fetch_pixiv_posts(cfg: Config, query_tag: str, narrow: str = "") -> List[di
             "is_banned": False,
             "_source": "pixiv",
             "_post_url": f"https://www.pixiv.net/artworks/{pid}",
+            "_pixiv_pages": page_rows if len(page_rows) >= 2 else [],
+            "_page": 0,
         })
+    return out
+
+
+def _pixiv_page_posts(post: dict) -> List[dict]:
+    """The other pages of a multi-page Pixiv work as post dicts (page 0 is the post itself)."""
+    pages = post.get("_pixiv_pages") or []
+    pid = int(post.get("_raw_id") or 0)
+    out: List[dict] = []
+    for n, pg in enumerate(pages):
+        if n == 0 or not pid:
+            continue
+        url = str(pg.get("url") or "")
+        ext = Path(urllib.parse.urlparse(url).path).suffix.lstrip(".").lower() or "jpg"
+        page = dict(post)
+        page.update({
+            "id": 6 * 10 ** 12 + pid * 100 + n,
+            "_raw_id": f"{pid}_p{n}",
+            "md5": f"px:{pid}_p{n}",
+            "file_ext": ext,
+            "file_url": url,
+            "large_file_url": str(pg.get("large") or url),
+            "_pixiv_pages": [],
+            "_page": n,
+        })
+        out.append(page)
     return out
 
 
@@ -4259,6 +4294,16 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
         if not picked:
             log("[WARN] nothing new to send this round")
             return 0
+        if cfg.pixiv_albums and any(it.post.get("_source") == "pixiv" and _has_variants(it.post) for it in picked):
+            expanded: List[Picked] = []
+            for it in picked:
+                if it.post.get("_source") == "pixiv" and _has_variants(it.post):
+                    expanded.extend(_expand_variant_album(
+                        cfg, hist, claimed, it, tmp_root, pfilters=pfilters, state=state,
+                        max_items=cfg.pixiv_album_max))
+                else:
+                    expanded.append(it)
+            picked = expanded
         if dry_run:
             log(f"[DRY-RUN] would send {len(picked)} image(s); nothing sent or recorded")
             return len(picked)
@@ -4321,7 +4366,10 @@ _RATING_ORDER = {"g": 0, "s": 1, "q": 2, "e": 3}
 
 
 def _has_variants(post: dict) -> bool:
-    if str(post.get("_source") or "danbooru") in ("wallhaven", "pixiv"):
+    src = str(post.get("_source") or "danbooru")
+    if src == "pixiv":
+        return len(post.get("_pixiv_pages") or []) >= 2         # the pages of one work are its variants
+    if src == "wallhaven":
         return False
     return bool(post.get("parent_id") or post.get("has_children"))
 
@@ -4336,6 +4384,8 @@ def _raw_post_int(post: dict) -> int:
 def _fetch_variant_family(cfg: Config, post: dict) -> List[dict]:
     """Fetch the parent + child variant family for a Danbooru/Gelbooru/Moebooru post."""
     src = str(post.get("_source") or "danbooru")
+    if src == "pixiv":
+        return [post] + _pixiv_page_posts(post)
     if src == "wallhaven":
         return [post]
     raw_id = _raw_post_int(post)
@@ -4512,6 +4562,7 @@ def _expand_variant_album(
     state: Optional[State] = None,
     batch_gender: str = "",
     tag_mode: bool = False,
+    max_items: int = 0,
 ) -> List[Picked]:
     """Expand a picked post into a sorted 2..VARIANT_MAX paired variant album when valid siblings exist."""
     if not _has_variants(seed.post):
@@ -4522,7 +4573,8 @@ def _expand_variant_album(
     v_filters = dict(pfilters) if pfilters else None
     if v_filters is not None:
         v_filters["min_score"] = min(int(v_filters.get("min_score") or 0), 0)
-    max_v = max(2, min(10, int(cfg.variant_max or 4)))
+    max_v = max(2, min(10, int(max_items or cfg.variant_max or 4)))
+    is_pixiv = str(seed.post.get("_source") or "") == "pixiv"
     root_raw = int(seed.post.get("parent_id") or 0) or _raw_post_int(seed.post)
     items: List[Picked] = [seed]
     for sib in family:
@@ -4535,8 +4587,8 @@ def _expand_variant_album(
             series_check=False, batch_gender=batch_gender,
         ):
             continue
-        if not _variant_is_real(seed.post, [it.post for it in items[1:]], sib):
-            continue
+        if not is_pixiv and not _variant_is_real(seed.post, [it.post for it in items[1:]], sib):
+            continue                                              # (pages of one Pixiv work always differ)
         variant = choose_variant(cfg, sib, pfilters=v_filters)
         if not variant:
             continue
@@ -4558,7 +4610,7 @@ def _expand_variant_album(
         reattribute_mascot(cfg, v_item)
         items.append(v_item)
     if len(items) >= 2:
-        items.sort(key=lambda it: (
+        items.sort(key=(lambda it: int(it.post.get("_page") or 0)) if is_pixiv else lambda it: (
             _RATING_ORDER.get(str(it.post.get("rating") or "g"), 9),
             0 if _raw_post_int(it.post) == root_raw else 1,
             _raw_post_int(it.post),
@@ -4588,7 +4640,7 @@ def run_variant(
         pfilters = profile_filters(cfg, prof)
         claimed: Set[int] = set()
         raw_srcs = [source_override] if source_override else (list(cfg.variant_sources) or list(cfg.sources) or ["danbooru"])
-        active_sources = [s for s in raw_srcs if s not in ("wallhaven", "pixiv")] or ["danbooru"]
+        active_sources = [s for s in raw_srcs if s != "wallhaven"] or ["danbooru"]
 
         picked: List[Picked] = []
         if query_override.strip():
@@ -7450,7 +7502,7 @@ def _build_sources_view(cfg: Config, state: State) -> Tuple[str, dict]:
         ("konachan", "Konachan", "desktop & widescreen wallpapers"),
         ("gelbooru", "Gelbooru", "huge catalog (optional GELBOORU_API_KEY)"),
         ("wallhaven", "Wallhaven", "curated PC/mobile wallpapers (optional WALLHAVEN_API_KEY)"),
-        ("pixiv", "Pixiv", "artist illustrations (needs PIXIV_REFRESH_TOKEN; no variants)"),
+        ("pixiv", "Pixiv", "artist illustrations (needs PIXIV_REFRESH_TOKEN; multi-page works post as albums)"),
     ]
     rows = [
         f"{'✅' if k in active else '⬜'} <b>{lbl}</b> (<code>{k}</code>) — <i>{desc}</i>"
@@ -7924,7 +7976,7 @@ _ENV_GROUPS: List[Tuple[str, str, List[str]]] = [
                              "HOYOLAB_INTERVAL_MINUTES"]),
     ("keys", "🔐 Source keys", ["DANBOORU_LOGIN", "DANBOORU_API_KEY", "GELBOORU_USER_ID", "GELBOORU_API_KEY", "KONACHAN_LOGIN",
                                 "KONACHAN_API_KEY", "KONACHAN_PASSWORD_HASH", "WALLHAVEN_API_KEY", "PIXIV_REFRESH_TOKEN", "GITHUB_TOKEN"]),
-    ("infra", "🛠 Infra & updates", ["DANBOORU_URL", "GELBOORU_URL", "KONACHAN_URL", "YANDERE_URL", "WALLHAVEN_URL", "PIXIV_MIN_BOOKMARKS", "PIXIV_ALLOW_AI", "PIXIV_TAG_MAP", "TELEGRAM_API",
+    ("infra", "🛠 Infra & updates", ["DANBOORU_URL", "GELBOORU_URL", "KONACHAN_URL", "YANDERE_URL", "WALLHAVEN_URL", "PIXIV_MIN_BOOKMARKS", "PIXIV_ALLOW_AI", "PIXIV_ALBUMS", "PIXIV_ALBUM_MAX", "PIXIV_TAG_MAP", "TELEGRAM_API",
                                       "SELF_UPDATE", "SELF_UPDATE_URL", "SELF_UPDATE_HOURS", "SELF_UPDATE_SHA256", "DATA_DIR", "PORT",
                                       "RUN_MODE", "BACKUP_INTERVAL_HOURS", "BACKUP_GIST_ID", "BACKUP_GIST_FILE", "BACKUP_CHAT_ID",
                                       "INDEX_POSTS", "INDEX_PIN", "INDEX_MESSAGE_IDS", "SAUCE_LOOKUP_ENABLED", "SAUCE_DB_PATH"]),

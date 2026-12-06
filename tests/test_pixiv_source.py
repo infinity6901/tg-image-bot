@@ -38,5 +38,28 @@ class PixivWordTests(unittest.TestCase):
         self.assertIn("1girl", tags.split())
 
 
+class PixivPagesTests(unittest.TestCase):
+    def post(self, pages=3):
+        return {"id": bot._scoped_post_id("pixiv", 777), "_raw_id": "777", "_source": "pixiv", "md5": "px:777",
+                "file_ext": "png", "file_url": "https://i.pximg.net/a_p0.png", "_page": 0,
+                "_pixiv_pages": [{"url": f"https://i.pximg.net/a_p{n}.png", "large": f"https://i.pximg.net/l_p{n}.jpg"}
+                                 for n in range(pages)]}
+
+    def test_multi_page_work_has_variants(self):
+        self.assertTrue(bot._has_variants(self.post(3)))
+        self.assertFalse(bot._has_variants(self.post(0)))
+
+    def test_page_posts(self):
+        pages = bot._pixiv_page_posts(self.post(3))
+        self.assertEqual([p["_page"] for p in pages], [1, 2])
+        self.assertEqual(pages[0]["_raw_id"], "777_p1")
+        self.assertEqual(pages[0]["large_file_url"], "https://i.pximg.net/l_p1.jpg")
+        self.assertEqual(len({p["id"] for p in pages} | {self.post()["id"]}), 3)
+
+    def test_family_starts_with_seed(self):
+        fam = bot._fetch_variant_family(bot.Config(), self.post(3))
+        self.assertEqual([p["_page"] for p in fam], [0, 1, 2])
+
+
 if __name__ == "__main__":
     unittest.main()
