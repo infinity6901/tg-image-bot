@@ -30,5 +30,19 @@ class VariantFilter(unittest.TestCase):
         self.assertTrue(bot._variant_is_real(self.seed, [], P("1girl hat coat snow ribbon")))
 
 
+class SameFile(unittest.TestCase):
+    def test_identical_bytes(self):
+        import tempfile
+        d = Path(tempfile.mkdtemp())
+        (d / "a.jpg").write_bytes(b"abc" * 100)
+        (d / "b.jpg").write_bytes(b"abc" * 100)
+        (d / "c.jpg").write_bytes(b"abd" * 100)
+        self.assertTrue(bot._same_file(d / "a.jpg", d / "b.jpg"))
+        self.assertFalse(bot._same_file(d / "a.jpg", d / "c.jpg"))
+
+    def test_chopped_tags_constant(self):
+        self.assertIn("cropped", bot._CHOPPED_TAGS)
+
+
 if __name__ == "__main__":
     unittest.main()

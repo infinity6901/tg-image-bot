@@ -3559,6 +3559,10 @@ def series_enforced(cfg: Config) -> bool:
                 and not cfg.only_chars and not parse_aliases(cfg.alias_text))
 
 
+# Always rejected: crops of a larger image and duplicate copies (these show up as chopped or repeated pictures)
+_CHOPPED_TAGS = {"cropped", "duplicate", "resized", "md5_mismatch", "pixel_perfect_duplicate"}
+
+
 def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict,
                        own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
                        state: Optional[State] = None, series_check: bool = False,
@@ -3636,6 +3640,8 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
             return no("strict_other_char")                                  # another character is tagged in this post
     if excl & tags:
         return no("excluded_tag")
+    if tags & _CHOPPED_TAGS:
+        return no("cropped_or_duplicate")
     if str(post.get("_source") or "") in ("wallhaven", "pixiv"):
         return True               # these sources have no reliable booru tags like 'solo'
     if not req <= tags:
@@ -4460,6 +4466,21 @@ def _variant_tagset(post: dict) -> Set[str]:
     return {t for t in str(post.get("tag_string") or "").lower().split() if t not in _VARIANT_IGNORE_TAGS}
 
 
+def _same_file(a: Path, b: Path) -> bool:
+    """True when two files have identical bytes."""
+    try:
+        if a.stat().st_size != b.stat().st_size:
+            return False
+        ha, hb = hashlib.sha256(), hashlib.sha256()
+        for path, h in ((a, ha), (b, hb)):
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+        return ha.digest() == hb.digest()
+    except OSError:
+        return False
+
+
 def _variant_is_real(seed_post: dict, kept: List[dict], sib: dict) -> bool:
     """False for copies that would look identical or chopped: duplicate/cropped/resized tags, a different
     canvas shape (a crop), or a sibling with the same rating and almost the same tags as one already kept."""
@@ -4525,6 +4546,10 @@ def _expand_variant_album(
             download_file(cfg, url, dest, cfg.max_bytes)
         except Exception as exc:
             log(f"[SKIP] variant post {shown_post_id(sib)}: {exc}")
+            continue
+        if any(_same_file(dest, it.path) for it in items):       # byte-identical copy under another post ID
+            log(f"[SKIP] variant post {shown_post_id(sib)}: identical file to one already in the album")
+            dest.unlink(missing_ok=True)
             continue
         claimed.add(int(sib["id"]))
         v_item = Picked(sib, seed.char_tag, dest, ext, seed.tag)
