@@ -994,6 +994,11 @@ class Config:
             "hoyolab_calendars": self.hoyolab_calendars,
             "hoyolab_specials": self.hoyolab_specials,
             "hoyolab_wallpapers": self.hoyolab_wallpapers,
+            "pixiv_min_bookmarks": self.pixiv_min_bookmarks,
+            "pixiv_allow_ai": self.pixiv_allow_ai,
+            "pixiv_albums": self.pixiv_albums,
+            "pixiv_album_max": self.pixiv_album_max,
+            "pixiv_tag_map": copy.deepcopy(self.pixiv_tag_map),
             "hoyolab_uid": self.hoyolab_uid,
             "hoyolab_interval": self.hoyolab_interval,
             "index_posts": self.index_posts,
@@ -6196,6 +6201,11 @@ _OVERRIDE_ALIASES: Dict[str, str] = {
     "variant_max": "variant_max", "variants_max": "variant_max",
     "variant_send": "variant_send",
     "variant_sources": "variant_sources",
+    # Pixiv
+    "pixiv_min_bookmarks": "pixiv_min_bookmarks", "pixiv_bookmarks": "pixiv_min_bookmarks",
+    "pixiv_allow_ai": "pixiv_allow_ai", "pixiv_ai": "pixiv_allow_ai",
+    "pixiv_albums": "pixiv_albums", "pixiv_album_max": "pixiv_album_max",
+    "pixiv_tag_map": "pixiv_tag_map",
     # Birthdays & HoYoLAB
     "birthdays": "birthdays",
     "bday_hour": "bday_hour", "birthday_hour": "bday_hour",
@@ -6225,6 +6235,8 @@ _WAKE_TRIGGER_KEYS = {
 }
 
 _BOOL_OVERRIDE_MAP: Dict[str, str] = {
+    "pixiv_allow_ai": "pixiv_allow_ai",
+    "pixiv_albums": "pixiv_albums",
     "strict_char": "strict_char",
     "artist_credit": "artist_credit",
     "birthdays": "birthdays",
@@ -6253,6 +6265,8 @@ _INT_OVERRIDE_SPECS: Dict[str, Tuple[str, int, int]] = {
     "wp_per_day": ("wp_per_day", 0, 6),
     "variant_per_day": ("variant_per_day", 0, 12),
     "variant_max": ("variant_max", 2, 10),
+    "pixiv_min_bookmarks": ("pixiv_min_bookmarks", 0, 10 ** 7),
+    "pixiv_album_max": ("pixiv_album_max", 2, 10),
     "wp_count": ("wp_count", 1, 5),
     "wp_min_px": ("wp_min_px", 0, 20000),
     "bday_count": ("bday_count", 1, 10),
@@ -6279,7 +6293,7 @@ _CHOICE_OVERRIDE_SPECS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
 
 _SET_CATEGORY_KEYS: Dict[str, List[str]] = {
     "schedule": ["interval", "count", "schedule_slots", "quiet_hours", "daily_limit", "missed_slot_policy", "send_as", "approval_mode", "chat_id", "max_mb", "max_history"],
-    "focus": ["sources", "wp_sources", "bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "mascots", "character_tags", "strict_char"],
+    "focus": ["pixiv_min_bookmarks", "pixiv_allow_ai", "pixiv_albums", "pixiv_album_max", "pixiv_tag_map", "sources", "wp_sources", "bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "mascots", "character_tags", "strict_char"],
     "filters": ["rating", "min_score", "min_posts", "require_tags", "exclude_tags", "min_aspect", "max_aspect", "score_weight", "artist_credit"],
     "gender": ["gender", "female_chance", "male_chance", "max_streak", "gender_overrides", "favorites", "fav_chance", "fav_min", "fav_max"],
     "wallpaper": ["wp_per_day", "wp_hour", "wp_type", "wp_count", "wp_send", "wp_max_mb", "wp_min_px", "variant_per_day", "variant_hour", "variant_max", "variant_send", "variant_sources"],
@@ -6414,6 +6428,8 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
             cfg.bday_message = ov["bday_message"].strip()
         if "custom_birthdays" in ov:
             cfg.custom_birthdays = parse_custom_birthdays(str(ov["custom_birthdays"] or ""))
+        if "pixiv_tag_map" in ov:
+            cfg.pixiv_tag_map = parse_pixiv_tag_map(str(ov["pixiv_tag_map"] or ""))
         if "series_tags" in ov:
             raw_st = ov["series_tags"]
             if isinstance(raw_st, list):
@@ -6712,6 +6728,16 @@ def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool
                 return False, "custom_birthdays format: <code>Rem=02-02, Frieren=05-14</code> (or <code>none</code>)"
             ov["custom_birthdays"] = raw_v
             display_val = f"{len(parsed_cb)} birthday(s)"
+    elif k == "pixiv_tag_map":
+        if v_low in ("none", "clear", "empty"):
+            ov["pixiv_tag_map"] = ""
+            display_val = "(none)"
+        else:
+            parsed_pm = parse_pixiv_tag_map(raw_v)
+            if not parsed_pm:
+                return False, "pixiv_tag_map format: <code>furina=フリーナ; hu tao=胡桃</code> (or <code>none</code>)"
+            ov["pixiv_tag_map"] = raw_v
+            display_val = ", ".join(f"{a}={b}" for a, b in sorted(parsed_pm.items())[:6])
     elif k == "bday_message":
         if not raw_v:
             return False, "bday_message cannot be empty"
@@ -7126,6 +7152,12 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
             f"• <code>strict_char</code> (<code>STRICT_CHARACTER</code>): <b>{_b(cfg.strict_char)}</b>{_m('strict_char')} — <i>solo character only</i>",
             f"• <code>mascots</code> (<code>MASCOT_TAGS</code>): <code>{_e(', '.join(cfg.mascots) if cfg.mascots else '(none)')}</code>{_m('mascots')}",
             f"• <code>character_tags</code> (<code>CHARACTER_TAGS</code>): <b>{'set' if cfg.base_alias_text.strip() else '(none)'}</b>{_m('character_tags')}",
+            "",
+            "🅿️ <b>Pixiv</b>",
+            f"• <code>pixiv_min_bookmarks</code> (<code>PIXIV_MIN_BOOKMARKS</code>): <b>{cfg.pixiv_min_bookmarks}</b>{_m('pixiv_min_bookmarks')} — <i>0 and up</i>",
+            f"• <code>pixiv_allow_ai</code> (<code>PIXIV_ALLOW_AI</code>): <b>{_b(cfg.pixiv_allow_ai)}</b>{_m('pixiv_allow_ai')} — <i>include AI-generated works</i>",
+            f"• <code>pixiv_albums</code> (<code>PIXIV_ALBUMS</code>): <b>{_b(cfg.pixiv_albums)}</b>{_m('pixiv_albums')} · <code>pixiv_album_max</code>: <b>{cfg.pixiv_album_max}</b>{_m('pixiv_album_max')} — <i>2..10 pages per album</i>",
+            f"• <code>pixiv_tag_map</code> (<code>PIXIV_TAG_MAP</code>): <b>{len(cfg.pixiv_tag_map)}</b> custom name(s){_m('pixiv_tag_map')} — <i>e.g. <code>furina=フリーナ; hu tao=胡桃</code></i>",
             "",
             "<b>Commands:</b> <code>/focus</code> · <code>/focus add series honkai:_star_rail 2, series chainsaw_man 3</code> · <code>/tag &lt;query&gt;</code>",
         ]

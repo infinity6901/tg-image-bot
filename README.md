@@ -140,6 +140,7 @@ Add `pixiv` to `SOURCES` and set `PIXIV_REFRESH_TOKEN`. Pixiv has no public API,
 - **Quality filters:** `PIXIV_MIN_BOOKMARKS` (default 200) replaces the booru score for Pixiv. AI-generated works are skipped unless `PIXIV_ALLOW_AI=1`. Manga and ugoira are skipped. X-restricted works count as rating `e`, and the safe/mild/suggestive levels map to `g`/`s`/`q`.
 - **Limits:** Pixiv posts have no reliable booru tags, so `REQUIRE_TAGS` (such as `solo`), the series check and the character-count check are not enforced on them. Pixiv is not used for tag/character discovery.
 - **Multi-page works:** a work with several pages is posted as one album of its pages (page order, up to `PIXIV_ALBUM_MAX`, default 4), because artists on Pixiv post an image and its variants together. Set `PIXIV_ALBUMS=0` to post only the first page. `/variant from pixiv` (or `/variant furina from pixiv`) picks a multi-page work and posts its pages as the variant album, up to `VARIANT_MAX`. Single-page works have no variants.
+- **Live settings:** change them from the admin DM without a restart: `/set pixiv_min_bookmarks 50`, `/set pixiv_allow_ai on`, `/set pixiv_albums off`, `/set pixiv_album_max 6`, `/set pixiv_tag_map furina=フリーナ; hu tao=胡桃` (`/set pixiv_tag_map none` clears it). They are listed under `/config` > Focus.
 - **Bandwidth:** images are fetched from `i.pximg.net` with the Pixiv referer. The bot prefers the resized ~1200px version for photos.
 
 ### Paired variant albums

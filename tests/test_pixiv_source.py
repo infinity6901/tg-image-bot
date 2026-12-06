@@ -61,5 +61,30 @@ class PixivPagesTests(unittest.TestCase):
         self.assertEqual([p["_page"] for p in fam], [0, 1, 2])
 
 
+class PixivSetTests(unittest.TestCase):
+    def test_set_pixiv_settings(self):
+        cfg = bot.Config()
+        state = bot.State(Path(tempfile.mkdtemp()) / "state.json")
+        for key, val in (("pixiv_min_bookmarks", "50"), ("pixiv_allow_ai", "on"), ("pixiv_albums", "off"),
+                         ("pixiv_album_max", "6"), ("pixiv_tag_map", "furina=フリーナ; hu tao=胡桃")):
+            ok, msg = bot._set_override(cfg, state, key, val)
+            self.assertTrue(ok, (key, msg))
+        self.assertEqual(cfg.pixiv_min_bookmarks, 50)
+        self.assertTrue(cfg.pixiv_allow_ai)
+        self.assertFalse(cfg.pixiv_albums)
+        self.assertEqual(cfg.pixiv_album_max, 6)
+        self.assertEqual(cfg.pixiv_tag_map.get("furina"), "フリーナ")
+        self.assertFalse(bot._set_override(cfg, state, "pixiv_album_max", "50")[0])
+        self.assertFalse(bot._set_override(cfg, state, "pixiv_tag_map", "nonsense")[0])
+
+    def test_settings_survive_reapply(self):
+        cfg = bot.Config()
+        state = bot.State(Path(tempfile.mkdtemp()) / "state.json")
+        bot._set_override(cfg, state, "pixiv_min_bookmarks", "75")
+        cfg.pixiv_min_bookmarks = 1
+        bot.apply_state_overrides(cfg, state)
+        self.assertEqual(cfg.pixiv_min_bookmarks, 75)
+
+
 if __name__ == "__main__":
     unittest.main()
