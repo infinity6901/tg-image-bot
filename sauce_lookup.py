@@ -1088,14 +1088,18 @@ def search_saucenao(
         hidden = _safe_int(h.get("hidden")) or 0
         is_nsfw = _is_saucenao_match_nsfw(index_id, index_name, hidden)
 
+        material_str = str(d.get("material") or "").strip()
+        raw_source = str(d.get("source") or "").strip()
+        source_as_title = "" if _looks_like_url(raw_source) else raw_source
         title = (
-            d.get("title")
-            or d.get("source")
-            or d.get("material")
-            or d.get("jp_name")
-            or d.get("eng_name")
+            str(d.get("title") or "").strip()
+            or str(d.get("eng_name") or "").strip()
+            or str(d.get("jp_name") or "").strip()
+            or source_as_title
             or ""
         )
+        if title and material_str and title.lower() == material_str.lower():
+            title = ""
         creator = (
             d.get("member_name")
             or d.get("creator")
@@ -1105,6 +1109,11 @@ def search_saucenao(
         )
         if isinstance(creator, list):
             creator = ", ".join(str(x) for x in creator if x)
+
+        urls = [str(u) for u in (d.get("ext_urls") or []) if isinstance(u, str)]
+        extra_src_url = _extract_source_page_url(raw_source)
+        if extra_src_url and extra_src_url not in urls:
+            urls.append(extra_src_url)
 
         parsed_matches.append(
             {
@@ -1116,10 +1125,10 @@ def search_saucenao(
                 "title": str(title),
                 "creator": str(creator),
                 "characters": str(d.get("characters", "")),
-                "material": str(d.get("material", "")),
+                "material": material_str,
                 "part": str(d.get("part", "")),
                 "est_time": str(d.get("est_time", "")),
-                "urls": [str(u) for u in (d.get("ext_urls") or []) if isinstance(u, str)],
+                "urls": urls,
             }
         )
 
@@ -1235,6 +1244,33 @@ def _is_http_url(url: Any) -> bool:
     return parts.scheme in ("http", "https") and bool(parts.netloc)
 
 
+def _looks_like_url(text: Any) -> bool:
+    if not isinstance(text, str):
+        return False
+    s = text.strip()
+    return s.startswith(("http://", "https://")) or _is_http_url(s)
+
+
+_PXIMG_ID_RE = re.compile(r"/(\d{5,12})(?:_p\d+|[._-])")
+
+
+def _extract_source_page_url(raw_source: str) -> str:
+    """Convert a raw SauceNAO source URL (like i.pximg.net) into a clickable page URL when possible."""
+    s = (raw_source or "").strip()
+    if not _is_http_url(s):
+        return ""
+    host = (urllib.parse.urlsplit(s).hostname or "").lower()
+    if urllib.parse.urlsplit(s).path.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".webm")) \
+            and "pximg.net" not in host:
+        return ""                                  # a direct file link is not a page a person can browse
+    if "pximg.net" in host:
+        m = _PXIMG_ID_RE.search(urllib.parse.urlsplit(s).path)
+        return f"https://www.pixiv.net/artworks/{m.group(1)}" if m else ""
+    if any(cdn in host for cdn in ("pbs.twimg.com", "cdn.donmai.us", "img3.gelbooru.com", "files.yande.re")):
+        return ""
+    return s
+
+
 def _url_label(url: str) -> str:
     host = urllib.parse.urlparse(url).netloc.lower().replace("www.", "")
     labels = {
@@ -1242,6 +1278,12 @@ def _url_label(url: str) -> str:
         "danbooru.donmai.us": "Danbooru",
         "gelbooru.com": "Gelbooru",
         "yande.re": "Yande.re",
+        "konachan.com": "Konachan",
+        "konachan.net": "Konachan",
+        "sankakucomplex.com": "Sankaku",
+        "e621.net": "e621",
+        "kemono.su": "Kemono",
+        "kemono.party": "Kemono",
         "twitter.com": "Twitter / X",
         "x.com": "X",
         "anilist.co": "AniList",
@@ -1308,8 +1350,13 @@ def format_result_message(
             lines.append(
                 f"<b>Source Found ({top['similarity']:.1f}%){nsfw_badge}</b>{cache_tag}"
             )
-            if top["title"]:
-                lines.append(f"<b>Title:</b> {_maybe_spoiler(top['title'], spoiler)}")
+            raw_title = str(top.get("title") or "").strip()
+            cached_src_url = _extract_source_page_url(raw_title) if _looks_like_url(raw_title) else ""
+            display_title = "" if _looks_like_url(raw_title) else raw_title
+            if display_title and top["material"] and display_title.lower() == str(top["material"]).strip().lower():
+                display_title = ""
+            if display_title:
+                lines.append(f"<b>Title:</b> {_maybe_spoiler(display_title, spoiler)}")
             if top["creator"]:
                 lines.append(f"<b>Artist:</b> {_maybe_spoiler(top['creator'], spoiler)}")
             if top["characters"]:
@@ -1332,15 +1379,26 @@ def format_result_message(
                 lines.append(f"<i>Index #{top['index_id']}</i>")
 
             seen_urls: set[str] = set()
+            seen_labels: set[str] = set()
             row: list[dict[str, str]] = []
+            cand_urls: list[str] = []
             for m in confident[:3]:
-                for u in m["urls"]:
-                    if _is_http_url(u) and u not in seen_urls:
-                        seen_urls.add(u)
-                        row.append({"text": _url_label(u), "url": u})
-                        if len(row) == 2:
-                            buttons.append(row)
-                            row = []
+                cand_urls.extend(m["urls"])
+            if cached_src_url:
+                cand_urls.append(cached_src_url)
+            for u in cand_urls:
+                if not _is_http_url(u):
+                    continue
+                norm_u = u.strip().rstrip("/")
+                lbl = _url_label(u)
+                if norm_u in seen_urls or lbl in seen_labels:
+                    continue
+                seen_urls.add(norm_u)
+                seen_labels.add(lbl)
+                row.append({"text": lbl, "url": u})
+                if len(row) == 2:
+                    buttons.append(row)
+                    row = []
             if row:
                 buttons.append(row)
         else:
@@ -1409,7 +1467,9 @@ def build_inline_articles(
     if top:
         is_nsfw = bool(top.get("is_nsfw")) or force_nsfw_tag
         badge = "[NSFW] " if is_nsfw else ""
-        title = f"{badge}{top['similarity']:.1f}% — {top.get('title') or 'Source Match'}"
+        raw_t = str(top.get("title") or "").strip()
+        nice_t = ("" if _looks_like_url(raw_t) else raw_t) or str(top.get("characters") or "").strip() or str(top.get("material") or "").strip() or "Source Match"
+        title = f"{badge}{top['similarity']:.1f}% — {nice_t}"
         desc_parts = []
         if engine == "tracemoe":
             desc_parts.append(f"Ep {top.get('episode', '?')} at {top.get('timestamp', '')}")
@@ -2221,4 +2281,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

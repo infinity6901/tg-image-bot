@@ -118,11 +118,23 @@ Set `QUIET_HOURS=23:30-07:00` to pause scheduled publishing overnight; ranges ca
 
 Set `ADMIN_USER_ID` to enable private admin commands and dashboard buttons. `APPROVAL_MODE=manual` sends candidate previews to the admin for approval before publication. Admin ID values may be separated with commas or whitespace.
 
-Useful commands include `/start`, `/status`, `/help`, `/stats`, `/logs`, `/post`, `/wallpaper`, `/sources`, `/credentials`, `/official`, `/index`, `/pause`, `/resume`, `/queue`, `/retry`, `/config`, `/profiles`, `/setprofile`, `/set`, `/fav`, `/char`, `/ban`, `/backup`, `/restore`, and `/update`. The exact command list is also shown by `/help` in Telegram. Destructive operations use confirmation buttons.
+Useful commands include `/start`, `/status`, `/help`, `/stats`, `/logs`, `/post`, `/wallpaper`, `/variant`, `/sources`, `/credentials`, `/env`, `/health`, `/official`, `/index`, `/pause`, `/resume`, `/queue`, `/retry`, `/config`, `/profiles`, `/setprofile`, `/set`, `/fav`, `/char`, `/ban`, `/backup`, `/restore`, and `/update`. The exact command list is also shown by `/help` in Telegram. Destructive operations use confirmation buttons.
 
 `/credentials` manages source API settings in the admin DM. Use `/credentials set gelbooru_user_id 12345` or `/credentials set gelbooru_api_key YOUR_KEY`; `/credentials` lists configured values in masked form, and `/credentials clear <key>` removes a saved override. Supported settings include Danbooru login/key/URL, Gelbooru user ID/key/URL, Konachan login/API key/password hash/URL, and Wallhaven API key/URL. Values are stored locally in `DATA_DIR/admin_credentials.json` and excluded from Gist and ZIP backups. Clearing an override restores the corresponding environment setting.
 
 For Konachan API authentication, set `KONACHAN_LOGIN` and `KONACHAN_API_KEY` using the API key shown in your Konachan account. Both values must be set; the bot prefers this key when present. For older Moebooru API setups, `KONACHAN_PASSWORD_HASH` is supported as a fallback with the login; use Konachan's site-specific salted SHA-1 hash, never your plaintext password. If neither credential is configured, requests remain anonymous. In the admin DM, use `/credentials set konachan_login USERNAME` and `/credentials set konachan_api_key KEY`. The legacy hash can be set with `/credentials set konachan_password_hash HASH`. Keys and hashes are masked in credential listings.
+
+### Admin DM control panel
+
+The dashboard (`/start`) has buttons for gender, pause/resume, posting, wallpapers, variants, sources, environment, health, config, favorites, logs, backup, update and character rebuild. Coloured buttons mark the active choice (blue), enabled toggles and confirmations (green) and destructive or pause actions (red).
+
+- `/env` shows the effective value of every setting on the host, grouped (core, schedule, filters, gender, wallpaper and variants, events, source keys, infra and updates). Secrets are masked. A green dot means the setting can be changed live with `/set <NAME> <value>`; a circular-arrows mark means it only changes in the host environment or `.env` (restart needed). A lightning mark shows a live override value. `/env <text>` searches by name.
+- `/health` (or the Health button) pings Telegram and every image source once and reports post counts and response times, with hints for missing Gelbooru credentials. It downloads only small JSON listings.
+- `/credentials` (also reachable from `/sources` and `/env`) shows which API settings are configured. The message you send with a key is deleted from the chat automatically after it is saved.
+
+### Paired variant albums
+
+`VARIANT_PER_DAY=1` posts that many albums per day, each made of an image and its Danbooru/Gelbooru/Yande.re/Konachan parent/child variants (2 to `VARIANT_MAX` images, sorted by rating then post ID). `VARIANT_HOUR` sets the first drop time, `VARIANT_SEND` is `auto` (follow `SEND_AS`), `photo` or `document`, and `VARIANT_SOURCES` optionally limits the sources (blank follows `SOURCES`; Wallhaven has no variants). Albums follow the active focus, rating and gender. Siblings must pass the same rating and tag filters, but not the minimum score. Use `/variant [character or tag]`, the Variant button, or `python danbooru_tg_bot.py --variant` for one now. Set `VARIANT_PER_DAY=0` to turn it off.
 
 ### Wallpapers and birthdays
 
@@ -182,7 +194,7 @@ python danbooru_tg_bot.py --post-index
 python danbooru_tg_bot.py --check-official
 ```
 
-`--check` verifies Telegram and Danbooru access. `--dry-run` picks and downloads candidates without sending or recording them. `--wallpaper`, `--birthday`, `--post-index`, and `--check-official` run their named task and exit. These options are mutually exclusive.
+`--check` verifies Telegram and Danbooru access. `--dry-run` picks and downloads candidates without sending or recording them. `--wallpaper`, `--variant`, `--birthday`, `--post-index`, and `--check-official` run their named task and exit. These options are mutually exclusive.
 
 ## Configuration reference
 
@@ -237,7 +249,7 @@ If the host does not allow custom arguments, set `RUN_MODE=loop` and launch the 
 - Self-update is code execution by design. A configured SHA-256 pin verifies the exact script; leaving it blank skips that integrity check.
 - A Gist backup may contain bot history, configuration overrides, chat identifiers, and queue records. Keep the Gist private and protect its token.
 - Telegram and source API credentials, including Konachan login and key/hash, are sent only to their configured endpoints; do not point API URL overrides at untrusted hosts.
-- Admin-managed source credentials are stored in `DATA_DIR/admin_credentials.json`, which is not included in backups. Telegram retains the `/credentials set ...` message in the admin chat; delete that message after setting a secret if you do not want it kept in chat history.
+- Admin-managed source credentials are stored in `DATA_DIR/admin_credentials.json`, which is not included in backups. The bot deletes your `/credentials set ...` message after saving it; if Telegram refuses the delete, remove the message yourself.
 
 ## Repository contents
 

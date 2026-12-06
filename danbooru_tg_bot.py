@@ -71,6 +71,11 @@ Setup
      WALLPAPER_COUNT=1            # images per drop (1-5)
      WALLPAPER_MAX_MB=8           # skip originals bigger than this
      WALLPAPER_MIN_PX=1920        # long side must be at least this
+     VARIANT_PER_DAY=1            # 0 = off. Independent paired parent/child variant albums per day
+     VARIANT_HOUR=12              # time of the first variant drop (see TZ): 12, 12:30, 6:30 pm ...
+     VARIANT_MAX=4                # max images in a single paired variant album (2-10)
+     VARIANT_SEND=auto            # auto (follow SEND_AS) | photo | document
+     VARIANT_SOURCES=             # optional comma list of sources for variants (default: follow SOURCES)
      BIRTHDAYS=1                  # 1 = on a character's birthday post a solo spotlight album
      BIRTHDAY_HOUR=8              # time it is posted: 8, 08:15, 8:15 am ...
      BIRTHDAY_MESSAGE=            # first line of the album caption; {name} and {date} are filled in
@@ -117,6 +122,7 @@ Run
   python danbooru_tg_bot.py --once       # one batch now, then exit  (use with cron / schedulers)
   python danbooru_tg_bot.py --loop       # run forever, one batch every INTERVAL_MINUTES
   python danbooru_tg_bot.py --wallpaper pc|mobile   # send one wallpaper drop now and exit
+  python danbooru_tg_bot.py --variant               # send one paired variant album now and exit
   python danbooru_tg_bot.py --post-index     # publish / refresh the character index posts and exit
   python danbooru_tg_bot.py --check-official # check HoYoLAB now for official birthday/calendar posts
 
@@ -247,7 +253,8 @@ FALLBACK_TAGS: List[str] = [
 
 POST_FIELDS = (
     "id,md5,file_ext,file_size,file_url,large_file_url,image_width,image_height,"
-    "rating,score,tag_string,tag_string_character,tag_string_copyright,tag_string_artist,is_deleted,is_banned"
+    "rating,score,tag_string,tag_string_character,tag_string_copyright,tag_string_artist,is_deleted,is_banned,"
+    "parent_id,has_children"
 )
 GENSHIN_LOWER = {n.lower() for n in GENSHIN_NAMES}
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
@@ -852,6 +859,13 @@ class Config:
             self.wp_send = "both"
         self.wp_max_bytes = int(env_float("WALLPAPER_MAX_MB", 8, lo=0.5, hi=50.0) * 1024 * 1024)
         self.wp_min_px = env_int("WALLPAPER_MIN_PX", 1920, 0, 20000)
+        self.variant_per_day = env_int("VARIANT_PER_DAY", 1, 0, 12)
+        self.variant_minute = parse_clock("VARIANT_HOUR", 12 * 60)
+        self.variant_max = env_int("VARIANT_MAX", 4, 2, 10)
+        self.variant_send = (e("VARIANT_SEND") or "auto").strip().lower()
+        if self.variant_send not in ("auto", "photo", "document"):
+            self.variant_send = "auto"
+        self.variant_sources = parse_sources_list(e("VARIANT_SOURCES") or "")
         bday_default = "1" if (self.bot_preset == "genshin" or self.custom_birthdays) else "0"
         self.birthdays = (e("BIRTHDAYS") or bday_default).strip().lower() not in ("0", "false", "no", "off")
         self.bday_minute = parse_clock("BIRTHDAY_HOUR", 8 * 60)
@@ -957,6 +971,11 @@ class Config:
             "wp_send": self.wp_send,
             "wp_max_bytes": self.wp_max_bytes,
             "wp_min_px": self.wp_min_px,
+            "variant_per_day": self.variant_per_day,
+            "variant_minute": self.variant_minute,
+            "variant_max": self.variant_max,
+            "variant_send": self.variant_send,
+            "variant_sources": list(self.variant_sources),
             "birthdays": self.birthdays,
             "bday_minute": self.bday_minute,
             "bday_message": self.bday_message,
@@ -3001,6 +3020,8 @@ def _fetch_moebooru_posts(cfg: Config, source: str, char_tag: str, narrow: str =
             "tag_string_artist": str(r.get("author") or ""),
             "is_deleted": str(r.get("status") or "") == "deleted",
             "is_banned": False,
+            "parent_id": int(r.get("parent_id") or 0) or None,
+            "has_children": bool(r.get("has_children")),
             "_source": source,
             "_post_url": f"{base}/post/show/{int(r['id'])}",
         })
@@ -3093,6 +3114,8 @@ def _fetch_gelbooru_posts(cfg: Config, char_tag: str, narrow: str = "",
             "tag_string_artist": "",
             "is_deleted": False,
             "is_banned": False,
+            "parent_id": int(r.get("parent_id") or 0) or None,
+            "has_children": str(r.get("has_children") or "").strip().lower() in ("true", "1", "yes"),
             "_source": "gelbooru",
             "_post_url": f"{base}/index.php?page=post&s=view&id={int(r['id'])}",
         })
@@ -3729,11 +3752,15 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
                recent_artists: Optional[Set[str]] = None,
                state: Optional[State] = None, series_check: bool = False,
                batch_gender: str = "", used_tags: Optional[Set[str]] = None,
-               required_series: Optional[List[str]] = None) -> Optional[Picked]:
+               required_series: Optional[List[str]] = None,
+               require_variants: bool = False) -> Optional[Picked]:
     pref_artists = pfilters.get("preferred_artists") if pfilters else None
     rej: Dict[str, int] = {}
     _LAST_REJECTS["text"] = f"fetched {len(posts)}" if posts else "source returned 0 posts"
     for post in order_posts(cfg, posts, recent_artists=recent_artists, preferred_artists=pref_artists):
+        if require_variants and not _has_variants(post):
+            rej["no_variants"] = rej.get("no_variants", 0) + 1
+            continue
         if not post_is_acceptable(cfg, hist, claimed, post, own_tags, pfilters=pfilters, state=state,
                                   series_check=series_check, batch_gender=batch_gender, used_tags=used_tags,
                                   required_series=required_series, rej=rej):
@@ -3775,6 +3802,7 @@ def _pick_from_active_sources(
     series_check: bool = False, batch_gender: str = "",
     used_tags: Optional[Set[str]] = None, narrow: str = "",
     required_series: Optional[List[str]] = None,
+    require_variants: bool = False,
 ) -> Optional[Picked]:
     """Try each active source until one yields a downloadable post that passes local filters."""
     order = _order_for_tag(query_tag, _source_fallback_order(sources) or ["danbooru"])
@@ -3791,9 +3819,10 @@ def _pick_from_active_sources(
             cfg, hist, claimed, posts, tmp_root, label, tag, own_tags,
             pfilters=pfilters, recent_artists=recent_artists, state=state,
             series_check=series_check, batch_gender=batch_gender, used_tags=used_tags,
-            required_series=required_series,
+            required_series=required_series, require_variants=require_variants,
         )
-        _note_source_result(source_query, source, bool(item))
+        if not require_variants:                          # variant-only filtering says nothing about a source's health
+            _note_source_result(source_query, source, bool(item))
         if item:
             return item
         suffix = _TRY_ANOTHER if index + 1 < len(order) else ""
@@ -4040,6 +4069,398 @@ def wallpaper_offsets(cfg: Config) -> List[int]:
     """Chronological minute offsets from WALLPAPER_HOUR (0 .. <1440), preserving wrap-around order."""
     n = cfg.wp_per_day
     return [i * 1440 // n for i in range(n)] if n > 0 else []
+
+
+def variant_offsets(cfg: Config) -> List[int]:
+    """Chronological minute offsets from VARIANT_HOUR (0 .. <1440), mirroring wallpaper_offsets."""
+    n = cfg.variant_per_day
+    return [i * 1440 // n for i in range(n)] if n > 0 else []
+
+
+_RATING_ORDER = {"g": 0, "s": 1, "q": 2, "e": 3}
+
+
+def _has_variants(post: dict) -> bool:
+    if str(post.get("_source") or "danbooru") == "wallhaven":
+        return False
+    return bool(post.get("parent_id") or post.get("has_children"))
+
+
+def _raw_post_int(post: dict) -> int:
+    try:
+        return int(post.get("_raw_id") or post.get("id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _fetch_variant_family(cfg: Config, post: dict) -> List[dict]:
+    """Fetch the parent + child variant family for a Danbooru/Gelbooru/Moebooru post."""
+    src = str(post.get("_source") or "danbooru")
+    if src == "wallhaven":
+        return [post]
+    raw_id = _raw_post_int(post)
+    raw_parent = int(post.get("parent_id") or 0)
+    root_raw = raw_parent if raw_parent > 0 else raw_id
+    if not root_raw:
+        return [post]
+    rows: List[dict] = []
+    try:
+        if src == "danbooru":
+            res = dan_get_json(cfg, _EP_POSTS, {
+                "tags": f"parent:{root_raw}", "limit": "20", "only": POST_FIELDS,
+            })
+            for r in (res if isinstance(res, list) else []):
+                if isinstance(r, dict) and r.get("id"):
+                    r.setdefault("_source", "danbooru")
+                    r.setdefault("_post_url", f"{cfg.danbooru}/posts/{int(r['id'])}")
+                    rows.append(r)
+        elif src in ("yandere", "konachan"):
+            base = cfg.yandere_url if src == "yandere" else cfg.konachan_url
+            params = {"tags": f"parent:{root_raw}", "limit": "20"}
+            if src == "konachan" and cfg.konachan_login:
+                params["login"] = cfg.konachan_login
+                if cfg.konachan_api_key:
+                    params["api_key"] = cfg.konachan_api_key
+                elif cfg.konachan_password_hash:
+                    params["password_hash"] = cfg.konachan_password_hash
+            res = _http_get_json(
+                f"{base}/post.json?{urllib.parse.urlencode(params)}",
+                {"User-Agent": UA, "Accept": _ACCEPT_JSON, "Referer": base + "/"},
+            )
+            r_norm = {"s": "g", "q": "q", "e": "e"}
+            for r in (res if isinstance(res, list) else []):
+                if not isinstance(r, dict) or not r.get("id"):
+                    continue
+                furl = str(r.get("file_url") or "")
+                ext = Path(urllib.parse.urlparse(furl).path).suffix.lstrip(".").lower() or str(r.get("file_ext") or "jpg")
+                rows.append({
+                    "id": _scoped_post_id(src, int(r["id"])),
+                    "_raw_id": str(int(r["id"])),
+                    "md5": str(r.get("md5") or ""),
+                    "file_ext": ext,
+                    "file_size": int(r.get("file_size") or 0),
+                    "file_url": furl,
+                    "large_file_url": str(r.get("sample_url") or r.get("jpeg_url") or furl),
+                    "image_width": int(r.get("width") or 0),
+                    "image_height": int(r.get("height") or 0),
+                    "rating": r_norm.get(str(r.get("rating") or "s").lower(), "g"),
+                    "score": int(r.get("score") or 0),
+                    "tag_string": str(r.get("tags") or ""),
+                    "tag_string_character": "",
+                    "tag_string_copyright": _real_copyrights(cfg, r.get("tags")),
+                    "tag_string_artist": str(r.get("author") or ""),
+                    "is_deleted": str(r.get("status") or "") == "deleted",
+                    "is_banned": False,
+                    "parent_id": int(r.get("parent_id") or 0) or None,
+                    "has_children": bool(r.get("has_children")),
+                    "_source": src,
+                    "_post_url": f"{base}/post/show/{int(r['id'])}",
+                })
+        elif src == "gelbooru":
+            params = {
+                "page": "dapi", "s": "post", "q": "index", "json": "1",
+                "limit": "20", "tags": f"parent:{root_raw}",
+            }
+            if cfg.gelbooru_user_id and cfg.gelbooru_api_key:
+                params["user_id"] = cfg.gelbooru_user_id
+                params["api_key"] = cfg.gelbooru_api_key
+            data = _http_get_json(
+                f"{cfg.gelbooru_url}/index.php?{urllib.parse.urlencode(params)}",
+                {"User-Agent": UA, "Accept": _ACCEPT_JSON, "Referer": cfg.gelbooru_url + "/"},
+            )
+            g_rows = data.get("post", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            r_norm = {"general": "g", "safe": "g", "sensitive": "s", "questionable": "q", "explicit": "e", "g": "g", "s": "s", "q": "q", "e": "e"}
+            for r in (g_rows if isinstance(g_rows, list) else []):
+                if not isinstance(r, dict) or not r.get("id"):
+                    continue
+                furl = str(r.get("file_url") or "")
+                ext = Path(urllib.parse.urlparse(furl).path).suffix.lstrip(".").lower() or "jpg"
+                rows.append({
+                    "id": _scoped_post_id("gelbooru", int(r["id"])),
+                    "_raw_id": str(int(r["id"])),
+                    "md5": str(r.get("md5") or ""),
+                    "file_ext": ext,
+                    "file_size": 0,
+                    "file_url": furl,
+                    "large_file_url": str(r.get("sample_url") or furl),
+                    "image_width": int(r.get("width") or 0),
+                    "image_height": int(r.get("height") or 0),
+                    "rating": r_norm.get(str(r.get("rating") or "general").lower(), "g"),
+                    "score": int(r.get("score") or 0),
+                    "tag_string": str(r.get("tags") or ""),
+                    "tag_string_character": "",
+                    "tag_string_copyright": _real_copyrights(cfg, r.get("tags")),
+                    "tag_string_artist": "",
+                    "is_deleted": False,
+                    "is_banned": False,
+                    "parent_id": int(r.get("parent_id") or 0) or None,
+                    "has_children": str(r.get("has_children") or "").strip().lower() in ("true", "1", "yes"),
+                    "_source": "gelbooru",
+                    "_post_url": f"{cfg.gelbooru_url}/index.php?page=post&s=view&id={int(r['id'])}",
+                })
+    except Exception as exc:
+        log(f"[WARN] variant family lookup failed for post {shown_post_id(post)}: {exc}")
+        return [post]
+
+    by_id: Dict[int, dict] = {int(post["id"]): post}
+    for r in rows:
+        by_id.setdefault(int(r["id"]), r)
+    family = list(by_id.values())
+    family.sort(key=lambda p: (
+        _RATING_ORDER.get(str(p.get("rating") or "g"), 9),
+        0 if _raw_post_int(p) == root_raw else 1,
+        _raw_post_int(p),
+    ))
+    return family
+
+
+def _expand_variant_album(
+    cfg: Config,
+    hist: History,
+    claimed: Set[int],
+    seed: Picked,
+    tmp_root: Path,
+    pfilters: Optional[dict] = None,
+    state: Optional[State] = None,
+    batch_gender: str = "",
+    tag_mode: bool = False,
+) -> List[Picked]:
+    """Expand a picked post into a sorted 2..VARIANT_MAX paired variant album when valid siblings exist."""
+    if not _has_variants(seed.post):
+        return [seed]
+    family = _fetch_variant_family(cfg, seed.post)
+    if len(family) < 2:
+        return [seed]
+    v_filters = dict(pfilters) if pfilters else None
+    if v_filters is not None:
+        v_filters["min_score"] = min(int(v_filters.get("min_score") or 0), 0)
+    max_v = max(2, min(10, int(cfg.variant_max or 4)))
+    root_raw = int(seed.post.get("parent_id") or 0) or _raw_post_int(seed.post)
+    items: List[Picked] = [seed]
+    for sib in family:
+        if len(items) >= max_v:
+            break
+        if int(sib.get("id") or 0) == seed.pid:
+            continue
+        if not post_is_acceptable(
+            cfg, hist, claimed, sib, None, pfilters=v_filters, state=state,
+            series_check=False, batch_gender=batch_gender,
+        ):
+            continue
+        variant = choose_variant(cfg, sib, pfilters=v_filters)
+        if not variant:
+            continue
+        url, ext = variant
+        dest = tmp_root / f"{int(sib['id'])}.{ext}"
+        try:
+            download_file(cfg, url, dest, cfg.max_bytes)
+        except Exception as exc:
+            log(f"[SKIP] variant post {shown_post_id(sib)}: {exc}")
+            continue
+        claimed.add(int(sib["id"]))
+        v_item = Picked(sib, seed.char_tag, dest, ext, seed.tag)
+        if tag_mode:
+            _apply_post_character_label(cfg, v_item)
+        reattribute_mascot(cfg, v_item)
+        items.append(v_item)
+    if len(items) >= 2:
+        items.sort(key=lambda it: (
+            _RATING_ORDER.get(str(it.post.get("rating") or "g"), 9),
+            0 if _raw_post_int(it.post) == root_raw else 1,
+            _raw_post_int(it.post),
+        ))
+        log(f"[VARIANT] paired {len(items)} variant(s) for {items[0].char_tag or shown_post_id(items[0].post)}: "
+            + ", ".join(shown_post_id(it.post) for it in items))
+    return items
+
+
+def run_variant(
+    cfg: Config,
+    hist: History,
+    dry_run: bool = False,
+    state: Optional[State] = None,
+    query_override: str = "",
+    source_override: str = "",
+) -> int:
+    """Independent paired variant album drop (like run_wallpaper), following universal focus/rating/gender."""
+    tmp_root = cfg.data_dir / "tmp_var"
+    shutil.rmtree(tmp_root, ignore_errors=True)
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    orig_send_as = cfg.send_as
+    try:
+        if cfg.variant_send in ("photo", "document"):
+            cfg.send_as = cfg.variant_send
+        prof_name, prof = get_active_profile(cfg, state)
+        pfilters = profile_filters(cfg, prof)
+        claimed: Set[int] = set()
+        raw_srcs = [source_override] if source_override else (list(cfg.variant_sources) or list(cfg.sources) or ["danbooru"])
+        active_sources = [s for s in raw_srcs if s != "wallhaven"] or ["danbooru"]
+
+        picked: List[Picked] = []
+        if query_override.strip():
+            qtag = _norm_tag(query_override)
+            gender = _pick_tag_batch_gender(cfg, pfilters, state)
+            g_narrow = "1girl" if gender == "female" else ("1boy" if gender == "male" else "")
+            log(f"[VARIANT] searching '{qtag}' ({gender}) via {', '.join(active_sources)}")
+            for _ in range(8):
+                if STOP.is_set():
+                    break
+                item = _pick_from_active_sources(
+                    cfg, hist, claimed, tmp_root, pretty_name(qtag), qtag, qtag, active_sources,
+                    pfilters=pfilters, state=state, batch_gender=gender, narrow=g_narrow,
+                    require_variants=True,
+                )
+                if item:
+                    _apply_post_character_label(cfg, item)
+                    reattribute_mascot(cfg, item)
+                    v_items = _expand_variant_album(
+                        cfg, hist, claimed, item, tmp_root, pfilters=pfilters,
+                        state=state, batch_gender=gender, tag_mode=True,
+                    )
+                    if len(v_items) >= 2:
+                        picked = v_items
+                        break
+                    item.path.unlink(missing_ok=True)
+                time.sleep(1)
+        else:
+            eff_mode = str(prof.get("mode") or "auto")
+            if eff_mode == "auto":
+                if cfg.focus_items:
+                    eff_mode = "mixed"
+                else:
+                    eff_mode = "tags" if cfg.bot_preset in ("tags", "all") else "characters"
+            if eff_mode == "mixed" and cfg.focus_items and not prof.get("search_tags"):
+                items_mix = list(cfg.focus_items)
+                weights_mix = [max(0.01, float(it.get("weight", 1.0))) for it in items_mix]
+                gender = _pick_tag_batch_gender(cfg, pfilters, state)
+                g_narrow = "1girl" if gender == "female" else ("1boy" if gender == "male" else "")
+                log(f"[VARIANT] searching weighted focus mix ({gender}) | profile={prof_name}")
+                for _ in range(12):
+                    if STOP.is_set():
+                        break
+                    chosen_it = random.choices(items_mix, weights=weights_mix, k=1)[0]
+                    qtag = str(chosen_it["value"])
+                    ikind = str(chosen_it["kind"])
+                    ctag = qtag.split()[0]
+                    item = _pick_from_active_sources(
+                        cfg, hist, claimed, tmp_root, pretty_name(ctag), ctag, qtag, active_sources,
+                        pfilters=pfilters, state=state, batch_gender=gender, narrow=g_narrow,
+                        required_series=[ctag] if ikind == "series" else None,
+                        require_variants=True,
+                    )
+                    if item:
+                        if ikind in ("series", "tags"):
+                            _apply_post_character_label(cfg, item)
+                        reattribute_mascot(cfg, item)
+                        v_items = _expand_variant_album(
+                            cfg, hist, claimed, item, tmp_root, pfilters=pfilters,
+                            state=state, batch_gender=gender, tag_mode=(ikind in ("series", "tags")),
+                        )
+                        if len(v_items) >= 2:
+                            picked = v_items
+                            break
+                        item.path.unlink(missing_ok=True)
+                    time.sleep(1)
+            elif eff_mode == "tags":
+                gender = _pick_tag_batch_gender(cfg, pfilters, state)
+                g_narrow = "1girl" if gender == "female" else ("1boy" if gender == "male" else "")
+                if prof.get("search_tags"):
+                    base_st = list(prof.get("search_tags"))
+                    search_tags = [f"{s} scenery" for s in cfg.series_tags] if (prof_name == "landscapes" and cfg.series_tags) else base_st
+                elif cfg.search_tags:
+                    search_tags = list(cfg.search_tags)
+                elif cfg.series_tags:
+                    search_tags = list(cfg.series_tags)
+                else:
+                    search_tags = ["1girl"] if gender == "female" else (["1boy"] if gender == "male" else ["solo"])
+                log(f"[VARIANT] searching tags ({gender}) | profile={prof_name}")
+                for _ in range(10):
+                    if STOP.is_set():
+                        break
+                    qtag = random.choice(search_tags)
+                    ctag = qtag.split()[0]
+                    item = _pick_from_active_sources(
+                        cfg, hist, claimed, tmp_root, pretty_name(ctag), ctag, qtag, active_sources,
+                        pfilters=pfilters, state=state, batch_gender=gender, narrow=g_narrow,
+                        require_variants=True,
+                    )
+                    if item:
+                        _apply_post_character_label(cfg, item)
+                        reattribute_mascot(cfg, item)
+                        v_items = _expand_variant_album(
+                            cfg, hist, claimed, item, tmp_root, pfilters=pfilters,
+                            state=state, batch_gender=gender, tag_mode=True,
+                        )
+                        if len(v_items) >= 2:
+                            picked = v_items
+                            break
+                        item.path.unlink(missing_ok=True)
+                    time.sleep(1)
+            else:
+                all_chars = apply_gender_overrides(cfg, get_characters(cfg))
+                if not all_chars:
+                    log("[WARN] variant drop skipped: no characters available")
+                    return 0
+                gender = pick_run_gender(cfg, all_chars, state)
+                labels = [
+                    l for l, v in all_chars.items()
+                    if (gender == "any" or (v["gender"] == gender and not (cfg.mascots and v.get("tags") and all(is_mascot_tag(cfg, t) for t in v["tags"]))))
+                ]
+                random.shuffle(labels)
+                log(f"[VARIANT] searching {gender} characters ({len(labels)} available) | profile={prof_name}")
+                for label in labels[:18]:
+                    if STOP.is_set():
+                        break
+                    tag = random.choice(list(all_chars[label]["tags"]))
+                    item = _pick_from_active_sources(
+                        cfg, hist, claimed, tmp_root, label, tag, tag, active_sources,
+                        own_tags=set(all_chars[label]["tags"]), pfilters=pfilters,
+                        state=state, series_check=True, batch_gender=gender,
+                        require_variants=True,
+                    )
+                    if item:
+                        reattribute_mascot(cfg, item)
+                        v_items = _expand_variant_album(
+                            cfg, hist, claimed, item, tmp_root, pfilters=pfilters,
+                            state=state, batch_gender=gender, tag_mode=False,
+                        )
+                        if len(v_items) >= 2:
+                            picked = v_items
+                            break
+                        item.path.unlink(missing_ok=True)
+                    time.sleep(1)
+
+        if len(picked) < 2:
+            log("[WARN] no paired variant album found this time")
+            return 0
+        if dry_run:
+            log(f"[DRY-RUN] would send {len(picked)} paired variant image(s); nothing sent or recorded")
+            return len(picked)
+        if cfg.approval_mode == "manual" and cfg.admin_ids and state is not None:
+            n = _send_approval_previews(cfg, state, picked)
+            log(f"[APPROVAL] sent {n}/{len(picked)} variant preview(s) to admin DM for approval")
+            return 0
+        if state is not None:
+            qm = ContentQueue(state)
+            engine = DeliveryEngine(cfg, hist, qm)
+            claimed_pairs: List[Tuple[Picked, dict]] = []
+            for it in picked:
+                q_rec = qm.enqueue(
+                    str(it.post.get("_source") or "danbooru"), it.post, it.tag, it.char_tag,
+                    kind="post", mode=cfg.send_as,
+                )
+                claimed_q = qm.claim(q_rec["id"])
+                if claimed_q is not None:
+                    claimed_pairs.append((it, claimed_q))
+            n = engine.deliver_post_batch(claimed_pairs, tmp_root)
+            log(f"[DONE] sent {n}/{len(claimed_pairs)} paired variant image(s) to Telegram")
+            return n
+        n = send_batch(cfg, hist, picked)
+        log(f"[DONE] sent {n}/{len(picked)} paired variant image(s) to Telegram")
+        return n
+    finally:
+        cfg.send_as = orig_send_as
+        shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 def _schedule_cycle(anchor_min: int, now_ts: Optional[float] = None) -> Tuple[str, int]:
@@ -4563,6 +4984,21 @@ def run_extras(cfg: Config, hist: History, state: State, tick: bool = False) -> 
                     log(f"[WARN] wallpaper drop partially delivered ({sent}/{need}); will retry remaining {need - sent}")
             except Exception as exc:
                 log(f"[ERROR] wallpaper failed: {exc}")
+    if cfg.variant_per_day > 0 and not in_quiet_hours(cfg.quiet_hours) and schedule_due(state, "var", variant_offsets(cfg), cfg.variant_minute) and _retry_ok("var", tick):
+        rem_day = _daily_remaining(cfg, state)
+        if rem_day is not None and rem_day <= 0:
+            log("[INFO] variant album drop deferred: global DAILY_POST_LIMIT reached")
+        else:
+            try:
+                v_sent = run_variant(cfg, hist, state=state)
+                if v_sent:
+                    SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + v_sent
+                    SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
+                    _bump_daily_posted(state, v_sent)
+                    record_analytics(state, "published", v_sent, profile="variant")
+                    mark_slot_done(state, "var", cfg.variant_minute)
+            except Exception as exc:
+                log(f"[ERROR] variant drop failed: {exc}")
     if cfg.birthdays:
         try:
             today = local_today()
@@ -5293,12 +5729,15 @@ ADMIN_MENU_COMMANDS = [
     {"command": "stats", "description": "Show daily/weekly analytics & health"},
     {"command": "post", "description": "Post now: /post [character] [count]"},
     {"command": "wallpaper", "description": "Send wallpaper: /wallpaper [pc|mobile]"},
+    {"command": "variant", "description": "Send paired variant album: /variant [character|tag]"},
     {"command": "official", "description": "Check HoYoLAB official posts now"},
     {"command": "index", "description": "Publish/refresh channel #tag index"},
     {"command": "pause", "description": "Pause scheduled posting"},
     {"command": "resume", "description": "Resume scheduled posting"},
     {"command": "set", "description": "Live override any setting: /set <key> <value>"},
     {"command": "credentials", "description": "Manage booru API credentials and source URLs"},
+    {"command": "env", "description": "Browse environment settings: /env [search]"},
+    {"command": "health", "description": "Test Telegram and every image source"},
     {"command": "unset", "description": "Revert one setting to .env: /unset <key>"},
     {"command": "config", "description": "Interactive config browser & live overrides"},
     {"command": "resetconfig", "description": "Clear live overrides back to .env"},
@@ -5405,6 +5844,12 @@ _OVERRIDE_ALIASES: Dict[str, str] = {
     "wp_send": "wp_send", "wallpaper_send": "wp_send",
     "wp_max_mb": "wp_max_mb", "wallpaper_max_mb": "wp_max_mb",
     "wp_min_px": "wp_min_px", "wallpaper_min_px": "wp_min_px",
+    # Variant albums
+    "variant_per_day": "variant_per_day", "variants_per_day": "variant_per_day",
+    "variant_hour": "variant_hour", "variants_hour": "variant_hour",
+    "variant_max": "variant_max", "variants_max": "variant_max",
+    "variant_send": "variant_send",
+    "variant_sources": "variant_sources",
     # Birthdays & HoYoLAB
     "birthdays": "birthdays",
     "bday_hour": "bday_hour", "birthday_hour": "bday_hour",
@@ -5429,7 +5874,7 @@ _OVERRIDE_ALIASES: Dict[str, str] = {
 }
 
 _WAKE_TRIGGER_KEYS = {
-    "interval", "schedule_slots", "quiet_hours", "wp_per_day", "wp_hour",
+    "interval", "schedule_slots", "quiet_hours", "wp_per_day", "wp_hour", "variant_per_day", "variant_hour",
     "birthdays", "bday_hour", "hoyolab_official", "hoyolab_interval", "backup_hours",
 }
 
@@ -5460,6 +5905,8 @@ _INT_OVERRIDE_SPECS: Dict[str, Tuple[str, int, int]] = {
     "fav_min": ("fav_min", 0, 10),
     "fav_max": ("fav_max", 0, 10),
     "wp_per_day": ("wp_per_day", 0, 6),
+    "variant_per_day": ("variant_per_day", 0, 12),
+    "variant_max": ("variant_max", 2, 10),
     "wp_count": ("wp_count", 1, 5),
     "wp_min_px": ("wp_min_px", 0, 20000),
     "bday_count": ("bday_count", 1, 10),
@@ -5481,6 +5928,7 @@ _CHOICE_OVERRIDE_SPECS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "gender": ("gender", ("random", "female", "male", "any")),
     "wp_type": ("wp_type", ("pc", "mobile")),
     "wp_send": ("wp_send", ("both", "document")),
+    "variant_send": ("variant_send", ("auto", "photo", "document")),
 }
 
 _SET_CATEGORY_KEYS: Dict[str, List[str]] = {
@@ -5488,7 +5936,7 @@ _SET_CATEGORY_KEYS: Dict[str, List[str]] = {
     "focus": ["sources", "wp_sources", "bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "mascots", "character_tags", "strict_char"],
     "filters": ["rating", "min_score", "min_posts", "require_tags", "exclude_tags", "min_aspect", "max_aspect", "score_weight", "artist_credit"],
     "gender": ["gender", "female_chance", "male_chance", "max_streak", "gender_overrides", "favorites", "fav_chance", "fav_min", "fav_max"],
-    "wallpaper": ["wp_per_day", "wp_hour", "wp_type", "wp_count", "wp_send", "wp_max_mb", "wp_min_px"],
+    "wallpaper": ["wp_per_day", "wp_hour", "wp_type", "wp_count", "wp_send", "wp_max_mb", "wp_min_px", "variant_per_day", "variant_hour", "variant_max", "variant_send", "variant_sources"],
     "events": ["birthdays", "bday_hour", "bday_message", "bday_count", "custom_birthdays", "hoyolab_official", "hoyolab_birthdays", "hoyolab_calendars", "hoyolab_specials", "hoyolab_wallpapers", "hoyolab_uid", "hoyolab_interval"],
     "system": ["index_posts", "index_ids", "index_pin", "backup_hours", "backup_chat_id", "backup_gist_id", "backup_gist_file"],
 }
@@ -5608,6 +6056,10 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
             wm = _parse_clock_str(str(ov["wp_hour"]))
             if wm is not None:
                 cfg.wp_minute = wm
+        if "variant_hour" in ov:
+            vm = _parse_clock_str(str(ov["variant_hour"]))
+            if vm is not None:
+                cfg.variant_minute = vm
         if "bday_hour" in ov:
             bm = _parse_clock_str(str(ov["bday_hour"]))
             if bm is not None:
@@ -5646,6 +6098,10 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
             raw_ws = ov["wp_sources"]
             ws_txt = ",".join(raw_ws) if isinstance(raw_ws, list) else str(raw_ws or "")
             cfg.wp_sources = [] if ws_txt.strip().lower() in ("", "none", "auto", "clear") else parse_sources_list(ws_txt)
+        if "variant_sources" in ov:
+            raw_vs = ov["variant_sources"]
+            vs_txt = ",".join(raw_vs) if isinstance(raw_vs, list) else str(raw_vs or "")
+            cfg.variant_sources = [] if vs_txt.strip().lower() in ("", "none", "auto", "clear") else parse_sources_list(vs_txt)
         if "mascots" in ov:
             raw_ms = ov["mascots"]
             parts = raw_ms if isinstance(raw_ms, list) else re.split(_LIST_SEP_RE, str(raw_ms or ""))
@@ -5828,7 +6284,7 @@ def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool
                 return False, "quiet_hours format: <code>23:00-07:00</code> (or <code>none</code>)"
             ov["quiet_hours"] = f"{_fmt_clock(qh[0])}-{_fmt_clock(qh[1])}"
             display_val = ov["quiet_hours"]
-    elif k in ("wp_hour", "bday_hour"):
+    elif k in ("wp_hour", "bday_hour", "variant_hour"):
         mins = _parse_clock_str(raw_v)
         if mins is None:
             return False, f"{k} must be a valid time like <code>09:00</code>, <code>8am</code>, or <code>21:30</code>"
@@ -5873,15 +6329,15 @@ def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool
             return False, f"sources must include at least one of: {', '.join(VALID_SOURCES)}"
         ov["sources"] = parsed_srcs
         display_val = ", ".join(parsed_srcs)
-    elif k == "wp_sources":
+    elif k in ("wp_sources", "variant_sources"):
         if v_low in ("none", "auto", "clear", "empty"):
-            ov["wp_sources"] = []
+            ov[k] = []
             display_val = "(follow SOURCES)"
         else:
             parsed_ws = parse_sources_list(raw_v)
             if not parsed_ws:
-                return False, f"wp_sources must be from: {', '.join(VALID_SOURCES)} (or <code>auto</code>)"
-            ov["wp_sources"] = parsed_ws
+                return False, f"{k} must be from: {', '.join(VALID_SOURCES)} (or <code>auto</code>)"
+            ov[k] = parsed_ws
             display_val = ", ".join(parsed_ws)
     elif k in ("characters", "mascots", "character_tags", "require_tags", "exclude_tags", "backup_chat_id", "backup_gist_id"):
         if v_low in ("none", "clear", "empty"):
@@ -6061,6 +6517,7 @@ def build_dashboard(cfg: Config, hist: History, state: State, banner: str = "") 
     g_extra = f" ({cfg.female_chance}% F{streak_txt})" if cfg.gender == "random" else ""
     ratings_txt = ",".join(cfg.ratings) if cfg.ratings else "any"
     wp_txt = f"{cfg.wp_per_day}/day ({cfg.wp_type})" if cfg.wp_per_day else "OFF"
+    var_txt = f"{cfg.variant_per_day}/day" if cfg.variant_per_day else "OFF"
     hoyo_txt = "ON" if cfg.hoyolab_official else "OFF"
 
     bar, bar_label = _progress_bar(cfg, paused)
@@ -6080,7 +6537,7 @@ def build_dashboard(cfg: Config, hist: History, state: State, banner: str = "") 
         "",
         "⏱ <b>Schedule</b>",
         f"<code>{bar}</code>  <code>{html.escape(bar_label)}</code>",
-        f"Interval <b>{cfg.interval}m</b> · Wallpaper <b>{wp_txt}</b> · HoYoLAB <b>{hoyo_txt}</b>",
+        f"Interval <b>{cfg.interval}m</b> · Wallpaper <b>{wp_txt}</b> · Variants <b>{var_txt}</b> · HoYoLAB <b>{hoyo_txt}</b>",
         "",
         "📊 <b>This session</b>",
         f"Sent <b>{SESSION_STATS['sent']}</b> · Batches <b>{SESSION_STATS['batches']}</b> · Errors <b>{SESSION_STATS['errors']}</b>",
@@ -6091,28 +6548,40 @@ def build_dashboard(cfg: Config, hist: History, state: State, banner: str = "") 
         f"<i>Updated {time.strftime('%H:%M:%S %Z')}</i>",
     ])
 
-    def _lbl(mode: str, text: str) -> str:
-        return f"{text} ✓" if cfg.gender == mode else text
+    def _gbtn(mode: str, label: str) -> dict:
+        if cfg.gender == mode:
+            return {"text": f"{label} ✓", "callback_data": f"g:{mode}", "style": "primary"}
+        return {"text": label, "callback_data": f"g:{mode}"}
 
     keyboard = {
         "inline_keyboard": [
             [
-                {"text": _lbl("random", "🎲 Random"), "callback_data": "g:random"},
-                {"text": _lbl("female", "👩 Female"), "callback_data": "g:female"},
-                {"text": _lbl("male", "👨 Male"), "callback_data": "g:male"},
+                _gbtn("random", "🎲 Random"),
+                _gbtn("female", "👩 Female"),
+                _gbtn("male", "👨 Male"),
             ],
             [
-                {"text": "▶️ Resume" if paused else "⏸ Pause", "callback_data": "act:toggle_pause"},
-                {"text": "📤 Post Now", "callback_data": "act:post"},
+                {
+                    "text": "▶️ Resume" if paused else "⏸ Pause",
+                    "callback_data": "act:toggle_pause",
+                    "style": "success" if paused else "danger",
+                },
+                {"text": "📤 Post Now", "callback_data": "act:post", "style": "primary"},
             ],
             [
                 {"text": "🖼 Wallpaper", "callback_data": "act:wallpaper"},
+                {"text": "🎭 Variant", "callback_data": "act:variant"},
                 {"text": "✨ Official", "callback_data": "act:official"},
             ],
             [
                 {"text": "⚙️ Config", "callback_data": "view:config"},
                 {"text": "⭐ Favorites", "callback_data": "view:favs"},
                 {"text": "📜 Logs", "callback_data": "view:logs"},
+            ],
+            [
+                {"text": "🌐 Sources", "callback_data": "view:sources"},
+                {"text": "🧾 Env", "callback_data": "view:env"},
+                {"text": "🩺 Health", "callback_data": "act:health"},
             ],
             [
                 {"text": "💾 Backup", "callback_data": "act:backup"},
@@ -6141,7 +6610,15 @@ _CONFIG_TABS = [
 
 def _config_keyboard(cfg: Optional[Config] = None, state: Optional[State] = None, active: str = "") -> dict:
     def _btn(sec: str, label: str) -> dict:
-        return {"text": f"{label} ✓" if active == sec else label, "callback_data": f"cfg:{sec}"}
+        if active == sec:
+            return {"text": f"{label} ✓", "callback_data": f"cfg:{sec}", "style": "primary"}
+        return {"text": label, "callback_data": f"cfg:{sec}"}
+
+    def _toggle_btn(text: str, cb: str, enabled: bool) -> dict:
+        btn = {"text": text, "callback_data": cb}
+        if enabled:
+            btn["style"] = "success"
+        return btn
 
     rows: List[List[dict]] = []
     if cfg is not None and state is not None:
@@ -6154,13 +6631,19 @@ def _config_keyboard(cfg: Optional[Config] = None, state: Optional[State] = None
                 {"text": f"🧐 Approval: {cfg.approval_mode} → {next_app}", "callback_data": f"cset:schedule:approval_mode:{next_app}"},
             ])
             rows.append([
-                {"text": "▶️ Resume Loop" if paused else "⏸ Pause Loop", "callback_data": "cset:schedule:_pause:toggle"},
+                {
+                    "text": "▶️ Resume Loop" if paused else "⏸ Pause Loop",
+                    "callback_data": "cset:schedule:_pause:toggle",
+                    "style": "success" if paused else "danger",
+                },
                 {"text": "⏭ Skip Next Slot", "callback_data": "cset:schedule:_skip:1"},
             ])
         elif active == "filters":
             r_cur = ",".join(cfg.ratings) if cfg.ratings else "any"
             def _rbtn(rval: str, lbl: str) -> dict:
-                return {"text": f"{lbl} ✓" if r_cur == rval else lbl, "callback_data": f"cset:filters:rating:{rval}"}
+                if r_cur == rval:
+                    return {"text": f"{lbl} ✓", "callback_data": f"cset:filters:rating:{rval}", "style": "primary"}
+                return {"text": lbl, "callback_data": f"cset:filters:rating:{rval}"}
             rows.append([_rbtn("g", "🟢 g"), _rbtn("s", "🟡 s"), _rbtn("q", "🟠 q"), _rbtn("g,s", "g,s"), _rbtn("any", "🌐 any")])
             sc_down = max(-1000, cfg.min_score - 5)
             sc_up = cfg.min_score + 5
@@ -6168,35 +6651,43 @@ def _config_keyboard(cfg: Optional[Config] = None, state: Optional[State] = None
             rows.append([
                 {"text": f"⭐ Score -5 ({sc_down})", "callback_data": f"cset:filters:min_score:{sc_down}"},
                 {"text": f"⭐ Score +5 ({sc_up})", "callback_data": f"cset:filters:min_score:{sc_up}"},
-                {"text": f"🎨 Credit: {'ON' if cfg.artist_credit else 'OFF'}", "callback_data": f"cset:filters:artist_credit:{next_ac}"},
+                _toggle_btn(f"🎨 Credit: {'ON' if cfg.artist_credit else 'OFF'}", f"cset:filters:artist_credit:{next_ac}", cfg.artist_credit),
             ])
         elif active == "gender":
             def _gbtn(gval: str, lbl: str) -> dict:
-                return {"text": f"{lbl} ✓" if cfg.gender == gval else lbl, "callback_data": f"cset:gender:gender:{gval}"}
+                if cfg.gender == gval:
+                    return {"text": f"{lbl} ✓", "callback_data": f"cset:gender:gender:{gval}", "style": "primary"}
+                return {"text": lbl, "callback_data": f"cset:gender:gender:{gval}"}
             rows.append([_gbtn("random", "🎲 Random"), _gbtn("female", "👩 Female"), _gbtn("male", "👨 Male"), _gbtn("any", "🌐 Any")])
         elif active == "wallpaper":
             next_wt = "mobile" if cfg.wp_type == "pc" else "pc"
             next_ws = "document" if cfg.wp_send == "both" else "both"
+            next_vd = 1 if cfg.variant_per_day == 0 else (2 if cfg.variant_per_day == 1 else 0)
+            next_vs = {"auto": "photo", "photo": "document", "document": "auto"}.get(cfg.variant_send, "auto")
             rows.append([
-                {"text": f"🖥 Type: {cfg.wp_type} → {next_wt}", "callback_data": f"cset:wallpaper:wp_type:{next_wt}"},
-                {"text": f"📎 Send: {cfg.wp_send} → {next_ws}", "callback_data": f"cset:wallpaper:wp_send:{next_ws}"},
+                {"text": f"🖥 WP Type: {cfg.wp_type} → {next_wt}", "callback_data": f"cset:wallpaper:wp_type:{next_wt}"},
+                {"text": f"📎 WP Send: {cfg.wp_send} → {next_ws}", "callback_data": f"cset:wallpaper:wp_send:{next_ws}"},
+            ])
+            rows.append([
+                {"text": f"🎭 Variants: {cfg.variant_per_day}/day → {next_vd}/day", "callback_data": f"cset:wallpaper:variant_per_day:{next_vd}"},
+                {"text": f"📦 Var Send: {cfg.variant_send} → {next_vs}", "callback_data": f"cset:wallpaper:variant_send:{next_vs}"},
             ])
         elif active == "events":
             next_bd = "off" if cfg.birthdays else "on"
             next_hy = "off" if cfg.hoyolab_official else "on"
             rows.append([
-                {"text": f"🎂 Birthdays: {'ON' if cfg.birthdays else 'OFF'}", "callback_data": f"cset:events:birthdays:{next_bd}"},
-                {"text": f"✨ HoYoLAB: {'ON' if cfg.hoyolab_official else 'OFF'}", "callback_data": f"cset:events:hoyolab_official:{next_hy}"},
+                _toggle_btn(f"🎂 Birthdays: {'ON' if cfg.birthdays else 'OFF'}", f"cset:events:birthdays:{next_bd}", cfg.birthdays),
+                _toggle_btn(f"✨ HoYoLAB: {'ON' if cfg.hoyolab_official else 'OFF'}", f"cset:events:hoyolab_official:{next_hy}", cfg.hoyolab_official),
             ])
         elif active == "system":
             next_ix = "off" if cfg.index_posts else "on"
             rows.append([
-                {"text": f"📑 Index: {'ON' if cfg.index_posts else 'OFF'}", "callback_data": f"cset:system:index_posts:{next_ix}"},
+                _toggle_btn(f"📑 Index: {'ON' if cfg.index_posts else 'OFF'}", f"cset:system:index_posts:{next_ix}", cfg.index_posts),
                 {"text": "🧹 Rebuild Chars", "callback_data": "act:refreshchars"},
                 {"text": "💾 Backup Now", "callback_data": "act:backup"},
             ])
         elif active == "overrides":
-            rows.append([{"text": "♻️ Reset All Live Overrides", "callback_data": "cset:overrides:_reset:ask"}])
+            rows.append([{"text": "♻️ Reset All Live Overrides", "callback_data": "cset:overrides:_reset:ask", "style": "danger"}])
 
     rows.extend([
         [_btn("schedule", "📅 Schedule"), _btn("focus", "🎯 Focus"), _btn("filters", "🔍 Filters")],
@@ -6230,7 +6721,7 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
         sec = "filters"
     elif sec in ("fav", "favs", "favorites"):
         sec = "gender"
-    elif sec in ("wp", "wallpapers"):
+    elif sec in ("wp", "wallpapers", "variant", "variants"):
         sec = "wallpaper"
     elif sec in ("event", "bday", "birthdays", "hoyolab"):
         sec = "events"
@@ -6334,7 +6825,14 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
             f"• <code>wp_max_mb</code> (<code>WALLPAPER_MAX_MB</code>): <b>{cfg.wp_max_bytes / 1048576:g} MB</b>{_m('wp_max_mb')} — <i>0.5..50</i>",
             f"• <code>wp_min_px</code> (<code>WALLPAPER_MIN_PX</code>): <b>{cfg.wp_min_px} px</b>{_m('wp_min_px')} — <i>min long side</i>",
             "",
-            "<b>Commands:</b> <code>/wallpaper pc</code> · <code>/set wp_per_day 2</code> · <code>/set wp_hour 20:00</code>",
+            "🎭 <b>Paired Variant Albums</b> <i>(independent schedule; follows universal focus, rating &amp; gender)</i>",
+            f"• <code>variant_per_day</code> (<code>VARIANT_PER_DAY</code>): <b>{cfg.variant_per_day}</b>/day{_m('variant_per_day')} — <i>0..12 (0=off)</i>",
+            f"• <code>variant_hour</code> (<code>VARIANT_HOUR</code>): <b>{_fmt_clock(cfg.variant_minute)}</b>{_m('variant_hour')} — <i>24h or am/pm</i>",
+            f"• <code>variant_max</code> (<code>VARIANT_MAX</code>): <b>{cfg.variant_max}</b>{_m('variant_max')} — <i>2..10 images/album</i>",
+            f"• <code>variant_send</code> (<code>VARIANT_SEND</code>): <b>{_e(cfg.variant_send)}</b>{_m('variant_send')} — <i>auto | photo | document</i>",
+            f"• <code>variant_sources</code> (<code>VARIANT_SOURCES</code>): <code>{_e(', '.join(cfg.variant_sources) if cfg.variant_sources else '(follow SOURCES)')}</code>{_m('variant_sources')}",
+            "",
+            "<b>Commands:</b> <code>/wallpaper pc</code> · <code>/variant [char|tag]</code> · <code>/set variant_per_day 2</code> · <code>/set variant_hour 18:00</code>",
         ]
     elif sec == "events":
         cb_txt = ", ".join(f"{k}={v}" for k, v in sorted(cfg.custom_birthdays.items())[:6]) if cfg.custom_birthdays else "(none)"
@@ -6676,9 +7174,19 @@ def _build_sources_view(cfg: Config, state: State) -> Tuple[str, dict]:
         "• <code>/post from wallhaven cyberpunk 3</code> · <code>/wallpaper pc from konachan</code>",
     ])
     toggles = [
-        {"text": f"{'✅' if k in active else '⬜'} {lbl}", "callback_data": f"src:toggle:{k}"}
+        (
+            {"text": f"✅ {lbl}", "callback_data": f"src:toggle:{k}", "style": "success"}
+            if k in active
+            else {"text": f"⬜ {lbl}", "callback_data": f"src:toggle:{k}"}
+        )
         for k, lbl, _ in src_meta
     ]
+    wp_wh_btn: Dict[str, str] = {"text": "🖼 WP: Wallhaven", "callback_data": "src:wp:wallhaven"}
+    wp_auto_btn: Dict[str, str] = {"text": "🖼 WP: Follow Main", "callback_data": "src:wp:auto"}
+    if cfg.wp_sources == ["wallhaven"]:
+        wp_wh_btn["style"] = "primary"
+    elif not cfg.wp_sources:
+        wp_auto_btn["style"] = "primary"
     kb = {
         "inline_keyboard": [
             toggles[:3],
@@ -6688,7 +7196,8 @@ def _build_sources_view(cfg: Config, state: State) -> Tuple[str, dict]:
                 {"text": "All Boorus", "callback_data": "src:preset:boorus"},
                 {"text": "All 5", "callback_data": "src:preset:all"},
             ],
-            [{"text": "🖼 WP: Wallhaven", "callback_data": "src:wp:wallhaven"}, {"text": "🖼 WP: Follow Main", "callback_data": "src:wp:auto"}],
+            [wp_wh_btn, wp_auto_btn],
+            [{"text": "🔐 Credentials", "callback_data": "view:creds"}, {"text": "🩺 Test sources", "callback_data": "act:health"}],
             [{"text": "⬅️ Back to Dashboard", "callback_data": "view:dash"}],
         ]
     }
@@ -6942,8 +7451,8 @@ def _create_confirm(state: State, action: str, payload: Optional[dict] = None) -
     state.update(_save)
     kb = {
         "inline_keyboard": [[
-            {"text": "✅ Confirm", "callback_data": f"cf:{token}:yes"},
-            {"text": "❌ Cancel", "callback_data": f"cf:{token}:no"},
+            {"text": "✅ Confirm", "callback_data": f"cf:{token}:yes", "style": "success"},
+            {"text": "❌ Cancel", "callback_data": f"cf:{token}:no", "style": "danger"},
         ]]
     }
     return token, kb
@@ -7009,8 +7518,8 @@ def _send_approval_previews(cfg: Config, state: State, picked: List[Picked], slo
         )
         kb = {
             "inline_keyboard": [[
-                {"text": "✅ Approve & Post", "callback_data": f"ap:{aid}:yes"},
-                {"text": "❌ Reject", "callback_data": f"ap:{aid}:no"},
+                {"text": "✅ Approve & Post", "callback_data": f"ap:{aid}:yes", "style": "success"},
+                {"text": "❌ Reject", "callback_data": f"ap:{aid}:no", "style": "danger"},
             ]]
         }
         delivered_mid = 0
@@ -7064,6 +7573,156 @@ def _build_logs_view(n: int = 25) -> str:
     return f"📜 <b>Recent Logs</b> (last {len(lines)})\n\n<pre>{html.escape(raw)}</pre>"
 
 
+def _build_credentials_view(cfg: Config) -> str:
+    labels = {
+        "danbooru_login": "Danbooru login", "danbooru_api_key": "Danbooru API key",
+        "danbooru_url": "Danbooru URL", "gelbooru_user_id": "Gelbooru user ID",
+        "gelbooru_api_key": "Gelbooru API key", "gelbooru_url": "Gelbooru URL",
+        "konachan_login": "Konachan login", "konachan_api_key": "Konachan API key",
+        "konachan_password_hash": "Konachan password hash", "konachan_url": "Konachan URL",
+        "wallhaven_api_key": "Wallhaven API key", "wallhaven_url": "Wallhaven URL",
+    }
+    rows = ["🔐 <b>Source API settings</b>"]
+    for key, label in labels.items():
+        value = str(getattr(cfg, _ADMIN_CREDENTIAL_ATTRIBUTES[key], "") or "")
+        secret = "key" in key or "password_hash" in key
+        if not value:
+            shown = "❌ not set"
+        elif secret:
+            shown = "✅ ••••" + value[-4:]
+        else:
+            shown = "✅ " + value
+        rows.append(f"• {label}: <code>{html.escape(shown)}</code>")
+    rows.extend([
+        "",
+        "Set: <code>/credentials set gelbooru_user_id 12345</code>",
+        "Set key: <code>/credentials set gelbooru_api_key YOUR_KEY</code> <i>(your message is auto-deleted)</i>",
+        "Konachan: <code>/credentials set konachan_login USERNAME</code> and <code>/credentials set konachan_api_key KEY</code> (legacy hash also supported)",
+        "Clear: <code>/credentials clear gelbooru_api_key</code>",
+        "Stored in <code>data/admin_credentials.json</code> and excluded from bot backups.",
+    ])
+    return "\n".join(rows)
+
+
+def _creds_keyboard() -> dict:
+    return {"inline_keyboard": [
+        [{"text": "🩺 Test sources", "callback_data": "act:health"}, {"text": "🌐 Sources", "callback_data": "view:sources"}],
+        [{"text": "🧾 Environment", "callback_data": "view:env"}, {"text": "⬅️ Back to Dashboard", "callback_data": "view:dash"}],
+    ]}
+
+
+_ENV_GROUPS: List[Tuple[str, str, List[str]]] = [
+    ("core", "🧩 Core", ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "ADMIN_USER_ID", "SOURCES", "BOT_PRESET", "ACTIVE_PROFILE",
+                          "SERIES_TAGS", "SEARCH_TAGS", "CHARACTERS", "CHARACTER_TAGS", "MASCOT_TAGS", "STRICT_CHARACTER", "TZ"]),
+    ("sched", "📅 Schedule", ["INTERVAL_MINUTES", "IMAGES_PER_RUN", "SCHEDULE_SLOTS", "QUIET_HOURS", "MISSED_SLOT_POLICY",
+                              "DAILY_POST_LIMIT", "APPROVAL_MODE", "SEND_AS", "MAX_MB", "MAX_HISTORY"]),
+    ("filters", "🔍 Filters", ["RATING", "MIN_SCORE", "MIN_POSTS", "MIN_ASPECT", "MAX_ASPECT", "SCORE_WEIGHT", "ARTIST_CREDIT",
+                               "DEFAULT_HASHTAGS", "EXTRA_HASHTAGS", "DISCOVER_MAX_CHARS"]),
+    ("gender", "🎲 Gender", ["GENDER", "FEMALE_CHANCE", "MALE_CHANCE", "GENDER_MAX_STREAK", "GENDER_OVERRIDES",
+                             "FAVORITES", "FAVORITES_CHANCE", "FAVORITES_MIN", "FAVORITES_MAX"]),
+    ("media", "🖼 Wallpaper & variants", ["WALLPAPER_PER_DAY", "WALLPAPER_HOUR", "WALLPAPER_TYPE", "WALLPAPER_COUNT", "WALLPAPER_SEND",
+                                          "WALLPAPER_MAX_MB", "WALLPAPER_MIN_PX", "WALLPAPER_SOURCES", "VARIANT_PER_DAY", "VARIANT_HOUR",
+                                          "VARIANT_MAX", "VARIANT_SEND", "VARIANT_SOURCES"]),
+    ("events", "🎂 Events", ["BIRTHDAYS", "BIRTHDAY_HOUR", "BIRTHDAY_IMAGES", "BIRTHDAY_MESSAGE", "CUSTOM_BIRTHDAYS", "HOYOLAB_OFFICIAL",
+                             "HOYOLAB_BIRTHDAYS", "HOYOLAB_CALENDARS", "HOYOLAB_SPECIALS", "HOYOLAB_WALLPAPERS", "HOYOLAB_UID",
+                             "HOYOLAB_INTERVAL_MINUTES"]),
+    ("keys", "🔐 Source keys", ["DANBOORU_LOGIN", "DANBOORU_API_KEY", "GELBOORU_USER_ID", "GELBOORU_API_KEY", "KONACHAN_LOGIN",
+                                "KONACHAN_API_KEY", "KONACHAN_PASSWORD_HASH", "WALLHAVEN_API_KEY", "GITHUB_TOKEN"]),
+    ("infra", "🛠 Infra & updates", ["DANBOORU_URL", "GELBOORU_URL", "KONACHAN_URL", "YANDERE_URL", "WALLHAVEN_URL", "TELEGRAM_API",
+                                      "SELF_UPDATE", "SELF_UPDATE_URL", "SELF_UPDATE_HOURS", "SELF_UPDATE_SHA256", "DATA_DIR", "PORT",
+                                      "RUN_MODE", "BACKUP_INTERVAL_HOURS", "BACKUP_GIST_ID", "BACKUP_GIST_FILE", "BACKUP_CHAT_ID",
+                                      "INDEX_POSTS", "INDEX_PIN", "INDEX_MESSAGE_IDS", "SAUCE_LOOKUP_ENABLED", "SAUCE_DB_PATH"]),
+]
+_ENV_SECRET_RE = re.compile(r"(TOKEN|API_KEY|PASSWORD|HASH|SHA256|_LOGIN|USER_ID)", re.I)
+
+
+def _env_line(name: str, ov: dict) -> str:
+    raw = os.environ.get(name)
+    alias = _OVERRIDE_ALIASES.get(name.lower())
+    editable = bool(alias) and name.lower() not in _ENV_ONLY_KEYS
+    if raw is None or not raw.strip():
+        shown = "—"
+    elif _ENV_SECRET_RE.search(name) or name in ("TELEGRAM_CHAT_ID", "BACKUP_CHAT_ID", "BACKUP_GIST_ID"):
+        shown = "✅ set" + (" (••••" + raw.strip()[-3:] + ")" if len(raw.strip()) > 8 else "")
+    else:
+        shown = raw.strip()
+        shown = shown[:56] + "…" if len(shown) > 57 else shown
+    live = ""
+    if editable and alias in ov:
+        lv = ov[alias]
+        lv_txt = ",".join(map(str, lv)) if isinstance(lv, (list, tuple, set)) else str(lv)
+        live = f" ⚡ <b>{html.escape(lv_txt[:40])}</b>"
+    mark = "🟢" if editable else "🔁"
+    return f"{mark} <code>{name}</code> = <code>{html.escape(shown)}</code>{live}"
+
+
+def _env_keyboard(active: str = "") -> dict:
+    def _b(key: str, label: str) -> dict:
+        if active == key:
+            return {"text": f"{label} ✓", "callback_data": f"envg:{key}", "style": "primary"}
+        return {"text": label, "callback_data": f"envg:{key}"}
+    btns = [_b(k, lbl) for k, lbl, _ in _ENV_GROUPS]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.append([{"text": "🔐 Credentials", "callback_data": "view:creds"}, {"text": "🩺 Test sources", "callback_data": "act:health"}])
+    rows.append([{"text": "⬅️ Back to Dashboard", "callback_data": "view:dash"}])
+    return {"inline_keyboard": rows}
+
+
+def _build_env_view(cfg: Config, state: State, group: str = "core", query: str = "") -> Tuple[str, dict]:
+    ov = state.get("overrides") or {}
+    ov = ov if isinstance(ov, dict) else {}
+    legend = "🟢 live-editable with <code>/set</code> · 🔁 restart / host-env only · ⚡ live override value"
+    q = query.strip().upper()
+    if q:
+        names = [n for _, _, ns in _ENV_GROUPS for n in ns if q in n]
+        if not names:
+            return f"🧾 <b>Environment</b> — nothing matches <code>{html.escape(q)}</code>", _env_keyboard()
+        body = [_env_line(n, ov) for n in names[:40]]
+        return "\n".join([f"🧾 <b>Environment</b> — search <code>{html.escape(q)}</code>", "", *body, "", legend]), _env_keyboard()
+    key = group if any(g[0] == group for g in _ENV_GROUPS) else "core"
+    _, title, names = next(g for g in _ENV_GROUPS if g[0] == key)
+    lines = [f"🧾 <b>Environment · {title}</b>", "<i>Effective values on this host (secrets are masked).</i>", ""]
+    lines += [_env_line(n, ov) for n in names]
+    lines += ["", legend, "Edit: <code>/set &lt;NAME&gt; &lt;value&gt;</code> · Search: <code>/env &lt;text&gt;</code>"]
+    if key in ("keys", "infra"):
+        lines.append("Source keys &amp; URLs: <code>/credentials</code>. Others change in your host's <code>.env</code>, then <code>/restart</code>.")
+    return "\n".join(lines), _env_keyboard(key)
+
+
+def _health_report(cfg: Config) -> str:
+    """Ping Telegram and every enabled source once, with timings. Safe to call from the action thread."""
+    rows = ["🩺 <b>Health check</b>", ""]
+    t0 = time.time()
+    try:
+        tg_call(cfg, "getMe", {})
+        rows.append(f"✅ Telegram API · {int((time.time() - t0) * 1000)} ms")
+    except Exception as exc:
+        rows.append(f"❌ Telegram API · {html.escape(str(exc)[:90])}")
+    active = set(cfg.sources)
+    for src in VALID_SOURCES:
+        t1 = time.time()
+        tag = "anime" if src == "wallhaven" else "solo"
+        flag = "" if src in active else " <i>(disabled)</i>"
+        try:
+            posts = fetch_source_posts(cfg, src, tag, wp_kind="pc" if src == "wallhaven" else "")
+            ms = int((time.time() - t1) * 1000)
+            if posts:
+                rows.append(f"✅ <b>{src}</b>{flag} · {len(posts)} posts · {ms} ms")
+            else:
+                hint = ""
+                if src == "gelbooru" and not (cfg.gelbooru_user_id and cfg.gelbooru_api_key):
+                    hint = " — add Gelbooru credentials (<code>/credentials</code>)"
+                elif src == "danbooru" and time.time() < _DAN_REFUSED.get(tag, 0.0):
+                    hint = " — Danbooru refused this query"
+                rows.append(f"⚠️ <b>{src}</b>{flag} · 0 posts · {ms} ms{hint}")
+        except Exception as exc:
+            rows.append(f"❌ <b>{src}</b>{flag} · {html.escape(str(exc)[:90])}")
+    backup = "✅ Gist configured" if (os.environ.get("BACKUP_GIST_ID") and os.environ.get("GITHUB_TOKEN")) else "⬜ Gist backup not configured"
+    rows += ["", f"{backup} · Self-update: <b>{'on' if _env_on('SELF_UPDATE') else 'off'}</b>"]
+    return "\n".join(rows)
+
+
+
 _HELP_TABS = [
     ("posting", "📤 Posting"),
     ("config", "⚙️ Config & /set"),
@@ -7076,7 +7735,9 @@ _HELP_TABS = [
 
 def _help_keyboard(active: str = "") -> dict:
     def _btn(sec: str, label: str) -> dict:
-        return {"text": f"{label} ✓" if active == sec else label, "callback_data": f"hlp:{sec}"}
+        if active == sec:
+            return {"text": f"{label} ✓", "callback_data": f"hlp:{sec}", "style": "primary"}
+        return {"text": label, "callback_data": f"hlp:{sec}"}
     return {
         "inline_keyboard": [
             [_btn("posting", "📤 Posting"), _btn("config", "⚙️ Config & /set"), _btn("focus", "🎯 Focus & Tags")],
@@ -7564,6 +8225,20 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                         txt, kb = _build_config_view(cfg, state)
                         if msg_id:
                             _edit_admin_msg(cfg, chat_id, msg_id, txt, kb)
+                    elif data == "view:sources":
+                        txt, kb = _build_sources_view(cfg, state)
+                        if msg_id:
+                            _edit_admin_msg(cfg, chat_id, msg_id, txt, kb)
+                    elif data == "view:creds":
+                        if msg_id:
+                            _edit_admin_msg(cfg, chat_id, msg_id, _build_credentials_view(cfg), _creds_keyboard())
+                    elif data == "view:env" or data.startswith("envg:"):
+                        txt, kb = _build_env_view(cfg, state, data.split(":", 1)[1] if data.startswith("envg:") else "core")
+                        if msg_id:
+                            _edit_admin_msg(cfg, chat_id, msg_id, txt, kb)
+                    elif data == "act:health":
+                        toast = "🩺 Testing sources..."
+                        _queue_action("health", chat_id)
                     elif data == "view:favs":
                         if msg_id:
                             _edit_admin_msg(cfg, chat_id, msg_id, _build_favs_view(cfg), back_kb)
@@ -7576,6 +8251,9 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                     elif data == "act:wallpaper":
                         toast = f"🖼 Queued {cfg.wp_type} wallpaper"
                         _queue_action("wallpaper", chat_id, {"kind": cfg.wp_type})
+                    elif data == "act:variant":
+                        toast = "🎭 Queued paired variant album"
+                        _queue_action("variant", chat_id)
                     elif data == "act:official":
                         toast = "✨ Checking HoYoLAB..."
                         _queue_action("official", chat_id)
@@ -8118,31 +8796,15 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                     state.set("paused", False)
                     WAKE.set()
                     _send_admin_msg(cfg, chat_id, "▶️ Scheduled posting <b>resumed</b>.")
+                elif cmd == "/env":
+                    txt, kb = _build_env_view(cfg, state, "core", " ".join(args))
+                    _send_admin_msg(cfg, chat_id, txt, kb)
+                elif cmd in ("/health", "/ping"):
+                    _send_admin_msg(cfg, chat_id, "🩺 Testing Telegram and every source...")
+                    _queue_action("health", chat_id)
                 elif cmd in ("/credentials", "/credential"):
                     if not args:
-                        labels = {
-                            "danbooru_login": "Danbooru login", "danbooru_api_key": "Danbooru API key",
-                            "danbooru_url": "Danbooru URL", "gelbooru_user_id": "Gelbooru user ID",
-                            "gelbooru_api_key": "Gelbooru API key", "gelbooru_url": "Gelbooru URL",
-                            "konachan_login": "Konachan login", "konachan_api_key": "Konachan API key",
-                            "konachan_password_hash": "Konachan password hash", "konachan_url": "Konachan URL",
-                            "wallhaven_api_key": "Wallhaven API key", "wallhaven_url": "Wallhaven URL",
-                        }
-                        rows = ["🔐 <b>Source API settings</b>"]
-                        for key, label in labels.items():
-                            value = getattr(cfg, _ADMIN_CREDENTIAL_ATTRIBUTES[key], "")
-                            configured = bool(value)
-                            shown = ("••••" + value[-4:] if configured and ("key" in key or "password_hash" in key) else ("set" if configured else "not set"))
-                            rows.append(f"• {label}: <code>{html.escape(shown)}</code>")
-                        rows.extend([
-                            "", "Set: <code>/credentials set gelbooru_user_id 12345</code>",
-                            "Set key: <code>/credentials set gelbooru_api_key YOUR_KEY</code>",
-                            "Konachan: <code>/credentials set konachan_login USERNAME</code> and <code>/credentials set konachan_api_key KEY</code> (legacy hash also supported)",
-                            "Clear: <code>/credentials clear gelbooru_api_key</code>",
-                            "Supported: <code>danbooru_login</code>, <code>danbooru_api_key</code>, <code>danbooru_url</code>, <code>gelbooru_user_id</code>, <code>gelbooru_api_key</code>, <code>gelbooru_url</code>, <code>konachan_login</code>, <code>konachan_api_key</code>, <code>konachan_password_hash</code>, <code>konachan_url</code>, <code>wallhaven_api_key</code>, <code>wallhaven_url</code>.",
-                            "Credentials are stored locally in <code>data/admin_credentials.json</code> and excluded from bot backups.",
-                        ])
-                        _send_admin_msg(cfg, chat_id, "\n".join(rows))
+                        _send_admin_msg(cfg, chat_id, _build_credentials_view(cfg), _creds_keyboard())
                     elif len(args) >= 2 and args[0].lower() == "clear":
                         key = args[1].lower()
                         if key not in _ADMIN_CREDENTIAL_ATTRIBUTES:
@@ -8157,7 +8819,13 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                             if key not in _ADMIN_CREDENTIAL_ATTRIBUTES:
                                 raise ValueError("unknown key; use /credentials to see supported keys")
                             _save_admin_credential(cfg, key, value)
-                            _send_admin_msg(cfg, chat_id, f"✅ Saved <code>{html.escape(key)}</code> locally.")
+                            gone = ""
+                            try:                                           # never leave a pasted key sitting in the chat
+                                tg_call(cfg, "deleteMessage", {"chat_id": chat_id, "message_id": str(msg.get("message_id"))})
+                                gone = " Your message with the value was deleted from this chat."
+                            except Exception:
+                                gone = " ⚠️ Delete your message with the key yourself."
+                            _send_admin_msg(cfg, chat_id, f"✅ Saved <code>{html.escape(key)}</code> locally.{gone}")
                         except ValueError as exc:
                             _send_admin_msg(cfg, chat_id, f"❌ {html.escape(str(exc))}")
                     else:
@@ -8574,6 +9242,13 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                     s_desc = f" from <b>{html.escape(src_arg)}</b>" if src_arg else ""
                     _send_admin_msg(cfg, chat_id, f"🖼 Queued <b>{kind}</b> wallpaper drop{s_desc}...")
                     _queue_action("wallpaper", chat_id, {"kind": kind, "source": src_arg})
+                elif cmd in ("/variant", "/variants"):
+                    src_arg, clean_args = _extract_source_arg(args)
+                    q_arg = " ".join(clean_args).strip()
+                    s_desc = f" from <b>{html.escape(src_arg)}</b>" if src_arg else ""
+                    lbl_txt = (f"paired variant album for <b>{html.escape(q_arg)}</b>" if q_arg else "paired variant album") + s_desc
+                    _send_admin_msg(cfg, chat_id, f"🎭 Queued {lbl_txt}...")
+                    _queue_action("variant", chat_id, {"query": q_arg, "source": src_arg})
                 elif cmd == "/official":
                     _send_admin_msg(cfg, chat_id, "✨ Checking HoYoLAB official feed...")
                     _queue_action("official", chat_id)
@@ -8916,6 +9591,28 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                         record_analytics(state, "published", n, profile=pname)
                     if chat_id:
                         _send_admin_msg(cfg, chat_id, f"✅ Posted <b>{n}</b> image(s)." if n else "⚠️ Nothing new to post.")
+            elif action == "health":
+                if chat_id:
+                    _send_admin_msg(cfg, chat_id, _health_report(cfg), {"inline_keyboard": [[
+                        {"text": "🔐 Credentials", "callback_data": "view:creds"},
+                        {"text": "⬅️ Dashboard", "callback_data": "view:dash"}]]})
+            elif action == "variant":
+                rem_day = _daily_remaining(cfg, state)
+                if rem_day is not None and rem_day <= 0:
+                    if chat_id:
+                        _send_admin_msg(cfg, chat_id, f"⛔ Daily post limit ({cfg.daily_limit}) reached for today.")
+                    continue
+                q_arg = str(payload.get("query") or "").strip()
+                src_ov = str(payload.get("source") or "").strip()
+                SESSION_STATS["busy"] = f"variant album {q_arg or ''}...".strip()
+                n = run_variant(cfg, hist, state=state, query_override=q_arg, source_override=src_ov)
+                if n:
+                    SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
+                    SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
+                    _bump_daily_posted(state, n)
+                    record_analytics(state, "published", n, profile="variant")
+                if chat_id:
+                    _send_admin_msg(cfg, chat_id, f"🎭 Sent paired variant album (<b>{n}</b> image(s))." if n else "⚠️ No paired variant set found matching current filters.")
             elif action == "wallpaper":
                 rem_day = _daily_remaining(cfg, state)
                 if rem_day is not None and rem_day <= 0:
@@ -9294,11 +9991,12 @@ def main() -> int:
     mode.add_argument("--check", action="store_true", help="verify Telegram + Danbooru access and exit")
     mode.add_argument("--dry-run", action="store_true", help="pick and download but do not send/record")
     mode.add_argument("--wallpaper", choices=("pc", "mobile"), help="send one wallpaper drop now and exit")
+    mode.add_argument("--variant", action="store_true", help="send one paired variant album now and exit")
     mode.add_argument("--birthday", metavar="NAME", help="post that character's birthday spotlight now and exit")
     mode.add_argument("--post-index", action="store_true", help="publish/refresh the character index posts and exit")
     mode.add_argument("--check-official", action="store_true", help="check HoYoLAB for official birthday/calendar posts, publish any new items, and exit")
     args = ap.parse_args()
-    if not any((args.once, args.loop, args.check, args.dry_run, args.wallpaper, args.post_index, args.birthday, args.check_official)) \
+    if not any((args.once, args.loop, args.check, args.dry_run, args.wallpaper, args.variant, args.post_index, args.birthday, args.check_official)) \
             and (os.environ.get("RUN_MODE") or "").strip().lower() == "loop":
         args.loop = True                              # hosts that cannot pass --loop: RUN_MODE=loop
 
@@ -9330,6 +10028,9 @@ def main() -> int:
     ContentQueue(state).recover_stale_items()
     if args.wallpaper:
         n = run_wallpaper(cfg, hist, apply_gender_overrides(cfg, get_characters(cfg)), args.wallpaper)
+        return 0 if n else 1
+    if args.variant:
+        n = run_variant(cfg, hist, state=state)
         return 0 if n else 1
     if args.birthday:
         chars = apply_gender_overrides(cfg, get_characters(cfg))
