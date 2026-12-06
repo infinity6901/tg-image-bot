@@ -4448,6 +4448,39 @@ def _fetch_variant_family(cfg: Config, post: dict) -> List[dict]:
     return family
 
 
+_VARIANT_JUNK_TAGS = {
+    "duplicate", "resized", "cropped", "upscaled", "downscaled", "md5_mismatch", "revision",
+    "bad_pixiv_id", "bad_id", "image_sample", "partial_scan", "scan_dust", "pixel_perfect_duplicate",
+}
+_VARIANT_IGNORE_TAGS = {"highres", "absurdres", "incredibly_absurdres", "lowres", "commentary",
+                        "commentary_request", "translated", "english_commentary", "bad_id"}
+
+
+def _variant_tagset(post: dict) -> Set[str]:
+    return {t for t in str(post.get("tag_string") or "").lower().split() if t not in _VARIANT_IGNORE_TAGS}
+
+
+def _variant_is_real(seed_post: dict, kept: List[dict], sib: dict) -> bool:
+    """False for copies that would look identical or chopped: duplicate/cropped/resized tags, a different
+    canvas shape (a crop), or a sibling with the same rating and almost the same tags as one already kept."""
+    st = _variant_tagset(sib)
+    if st & _VARIANT_JUNK_TAGS:
+        return False
+    try:
+        sa = float(seed_post.get("image_width") or 0) / max(1.0, float(seed_post.get("image_height") or 0))
+        va = float(sib.get("image_width") or 0) / max(1.0, float(sib.get("image_height") or 0))
+    except (TypeError, ValueError):
+        return False
+    if not sa or not va or abs(sa - va) / sa > 0.12:
+        return False                                          # different shape = cropped version
+    for other in [seed_post] + kept:
+        if str(other.get("rating") or "g") != str(sib.get("rating") or "g"):
+            continue
+        if len(_variant_tagset(other) ^ st) < 3:
+            return False                                      # same rating, near-identical tags
+    return True
+
+
 def _expand_variant_album(
     cfg: Config,
     hist: History,
@@ -4480,6 +4513,8 @@ def _expand_variant_album(
             cfg, hist, claimed, sib, None, pfilters=v_filters, state=state,
             series_check=False, batch_gender=batch_gender,
         ):
+            continue
+        if not _variant_is_real(seed.post, [it.post for it in items[1:]], sib):
             continue
         variant = choose_variant(cfg, sib, pfilters=v_filters)
         if not variant:
