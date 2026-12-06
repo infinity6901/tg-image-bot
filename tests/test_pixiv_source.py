@@ -86,5 +86,30 @@ class PixivSetTests(unittest.TestCase):
         self.assertEqual(cfg.pixiv_min_bookmarks, 75)
 
 
+class SourceChainTests(unittest.TestCase):
+    def cfg(self, token="", fallback=True):
+        c = bot.Config()
+        c.pixiv_refresh_token = token
+        c.source_fallback = fallback
+        return c
+
+    def test_chain_order_and_pixiv_needs_token(self):
+        self.assertEqual(bot._source_chain(self.cfg(), ["danbooru"]), ["danbooru", "gelbooru", "konachan", "yandere"])
+        self.assertEqual(bot._source_chain(self.cfg("tok"), ["danbooru"]),
+                         ["danbooru", "gelbooru", "pixiv", "konachan", "yandere"])
+
+    def test_requested_source_goes_first(self):
+        self.assertEqual(bot._source_chain(self.cfg("tok"), ["pixiv"])[:3], ["pixiv", "danbooru", "gelbooru"])
+
+    def test_fallback_can_be_turned_off(self):
+        self.assertEqual(bot._source_chain(self.cfg("tok", fallback=False), ["pixiv"]), ["pixiv"])
+
+    def test_set_source_fallback(self):
+        cfg = self.cfg()
+        state = bot.State(Path(tempfile.mkdtemp()) / "state.json")
+        self.assertTrue(bot._set_override(cfg, state, "source_fallback", "off")[0])
+        self.assertFalse(cfg.source_fallback)
+
+
 if __name__ == "__main__":
     unittest.main()

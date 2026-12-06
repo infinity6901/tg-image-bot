@@ -664,10 +664,26 @@ def _norm_source(name: str) -> str:
 
 
 def _source_fallback_order(sources: List[str]) -> List[str]:
-    """Keep Danbooru primary; prefer Gelbooru, then Konachan, for fallback searches."""
-    priority = {"danbooru": 0, "gelbooru": 1, "konachan": 2, "yandere": 3, "pixiv": 4, "wallhaven": 5}
+    """Keep Danbooru primary; fallback order is Danbooru, Gelbooru, Pixiv, Konachan, Yande.re (Wallhaven last)."""
+    priority = {"danbooru": 0, "gelbooru": 1, "pixiv": 2, "konachan": 3, "yandere": 4, "wallhaven": 5}
     normalized = list(dict.fromkeys(_norm_source(source) for source in sources if _norm_source(source)))
     return sorted(normalized, key=lambda source: priority.get(source, len(priority)))
+
+
+_CHAIN_SOURCES = ("danbooru", "gelbooru", "pixiv", "konachan", "yandere")
+
+
+def _source_chain(cfg: "Config", first: List[str]) -> List[str]:
+    """The sources to try for one search: the requested/configured ones first, then (SOURCE_FALLBACK=1) the rest of the
+    chain Danbooru > Gelbooru > Pixiv > Konachan > Yande.re. Pixiv joins only when a refresh token is set."""
+    order = _source_fallback_order(first) or ["danbooru"]
+    if not getattr(cfg, "source_fallback", True):
+        return order
+    for src in _CHAIN_SOURCES:
+        if src in order or (src == "pixiv" and not cfg.pixiv_refresh_token):
+            continue
+        order.append(src)
+    return order
 
 
 def parse_sources_list(raw: str) -> List[str]:
@@ -914,6 +930,7 @@ class Config:
         self.pixiv_refresh_token = (e("PIXIV_REFRESH_TOKEN") or "").strip()
         self.pixiv_min_bookmarks = env_int("PIXIV_MIN_BOOKMARKS", 200, 0, 10 ** 7)
         self.pixiv_allow_ai = (e("PIXIV_ALLOW_AI") or "0").strip().lower() in ("1", "true", "yes", "on")
+        self.source_fallback = (e("SOURCE_FALLBACK") or "1").strip().lower() not in ("0", "false", "no", "off")
         self.pixiv_albums = (e("PIXIV_ALBUMS") or "1").strip().lower() not in ("0", "false", "no", "off")
         self.pixiv_album_max = env_int("PIXIV_ALBUM_MAX", 4, 2, 10)
         self.pixiv_tag_map = parse_pixiv_tag_map(e("PIXIV_TAG_MAP") or "")
@@ -994,6 +1011,7 @@ class Config:
             "hoyolab_calendars": self.hoyolab_calendars,
             "hoyolab_specials": self.hoyolab_specials,
             "hoyolab_wallpapers": self.hoyolab_wallpapers,
+            "source_fallback": self.source_fallback,
             "pixiv_min_bookmarks": self.pixiv_min_bookmarks,
             "pixiv_allow_ai": self.pixiv_allow_ai,
             "pixiv_albums": self.pixiv_albums,
@@ -4085,7 +4103,7 @@ def _pick_from_active_sources(
     require_variants: bool = False,
 ) -> Optional[Picked]:
     """Try each active source until one yields a downloadable post that passes local filters."""
-    order = _order_for_tag(query_tag, _source_fallback_order(sources) or ["danbooru"])
+    order = _order_for_tag(query_tag, _source_chain(cfg, sources))
     for index, source in enumerate(order):
         source_query = query_tag
         try:
@@ -4189,7 +4207,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 qtag = random.choice(search_tags)
                 ctag = qtag.split()[0]
                 lbl = pretty_name(ctag)
-                source_order = _order_for_tag(qtag, _source_fallback_order(active_sources) or ["danbooru"])
+                source_order = _order_for_tag(qtag, _source_chain(cfg, active_sources))
                 seen_posts = opposite = 0                  # across sources: how many posts, how many of the wrong gender
                 opp_keys = ("male_batch_has_female", "male_batch_not_male") if gender == "male" \
                     else ("female_batch_has_male", "female_batch_not_female")
@@ -5154,7 +5172,7 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
                     break
                 own_tags = None if query_tags else set(tags)
                 tag = ",".join(query_tags[:2]) if query_tags else random.choice(tags)
-                source_order = _source_fallback_order(b_srcs) or ["danbooru"]
+                source_order = _source_chain(cfg, b_srcs)
                 for source_index, source in enumerate(source_order):
                     source_tag = (
                         ",".join(query_tags if source == "wallhaven" else query_tags[:2])
@@ -6206,6 +6224,7 @@ _OVERRIDE_ALIASES: Dict[str, str] = {
     "pixiv_allow_ai": "pixiv_allow_ai", "pixiv_ai": "pixiv_allow_ai",
     "pixiv_albums": "pixiv_albums", "pixiv_album_max": "pixiv_album_max",
     "pixiv_tag_map": "pixiv_tag_map",
+    "source_fallback": "source_fallback", "fallback": "source_fallback",
     # Birthdays & HoYoLAB
     "birthdays": "birthdays",
     "bday_hour": "bday_hour", "birthday_hour": "bday_hour",
@@ -6237,6 +6256,7 @@ _WAKE_TRIGGER_KEYS = {
 _BOOL_OVERRIDE_MAP: Dict[str, str] = {
     "pixiv_allow_ai": "pixiv_allow_ai",
     "pixiv_albums": "pixiv_albums",
+    "source_fallback": "source_fallback",
     "strict_char": "strict_char",
     "artist_credit": "artist_credit",
     "birthdays": "birthdays",
@@ -6293,7 +6313,7 @@ _CHOICE_OVERRIDE_SPECS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
 
 _SET_CATEGORY_KEYS: Dict[str, List[str]] = {
     "schedule": ["interval", "count", "schedule_slots", "quiet_hours", "daily_limit", "missed_slot_policy", "send_as", "approval_mode", "chat_id", "max_mb", "max_history"],
-    "focus": ["pixiv_min_bookmarks", "pixiv_allow_ai", "pixiv_albums", "pixiv_album_max", "pixiv_tag_map", "sources", "wp_sources", "bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "mascots", "character_tags", "strict_char"],
+    "focus": ["source_fallback", "pixiv_min_bookmarks", "pixiv_allow_ai", "pixiv_albums", "pixiv_album_max", "pixiv_tag_map", "sources", "wp_sources", "bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "mascots", "character_tags", "strict_char"],
     "filters": ["rating", "min_score", "min_posts", "require_tags", "exclude_tags", "min_aspect", "max_aspect", "score_weight", "artist_credit"],
     "gender": ["gender", "female_chance", "male_chance", "max_streak", "gender_overrides", "favorites", "fav_chance", "fav_min", "fav_max"],
     "wallpaper": ["wp_per_day", "wp_hour", "wp_type", "wp_count", "wp_send", "wp_max_mb", "wp_min_px", "variant_per_day", "variant_hour", "variant_max", "variant_send", "variant_sources"],
@@ -7140,6 +7160,7 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
             "🎯 <b>Config · Focus &amp; Discovery</b>",
             "",
             f"• <code>sources</code> (<code>SOURCES</code>): <code>{_e(', '.join(cfg.sources))}</code>{_m('sources')} · <code>wp_sources</code>: <code>{_e(', '.join(cfg.wp_sources) if cfg.wp_sources else '(follow SOURCES)')}</code>{_m('wp_sources')}",
+            f"• <code>source_fallback</code> (<code>SOURCE_FALLBACK</code>): <b>{_b(cfg.source_fallback)}</b>{_m('source_fallback')} — <i>when a source has nothing, try the next: Danbooru › Gelbooru › Pixiv › Konachan › Yande.re</i>",
             f"• <code>bot_preset</code> (<code>BOT_PRESET</code>): <b>{_e(cfg.bot_preset)}</b>{_m('bot_preset')} — <i>genshin | series | tags | all | characters</i>",
             f"• <b>Weighted mix</b>: <code>{_e(mix_txt)}</code>",
             f"• <code>series_tags</code> (<code>SERIES_TAGS</code>): <code>{_e(st_txt)}</code>{_m('series_tags')}",

@@ -132,6 +132,10 @@ The dashboard (`/start`) has buttons for gender, pause/resume, posting, wallpape
 - `/health` (or the Health button) pings Telegram and every image source once and reports post counts and response times, with hints for missing Gelbooru credentials. It downloads only small JSON listings.
 - `/credentials` (also reachable from `/sources` and `/env`) shows which API settings are configured. The message you send with a key is deleted from the chat automatically after it is saved.
 
+### Source fallback chain
+
+When a source has nothing usable for a search, the bot tries the next one in the chain **Danbooru > Gelbooru > Pixiv > Konachan > Yande.re**. The sources you picked (`SOURCES`, or the one in `/post from pixiv` or `/variant from gelbooru`) are tried first, then the rest of the chain. Pixiv joins the chain only when a refresh token is set, and Wallhaven is never added automatically. This covers scheduled posts, `/post`, `/variant` and birthday drops. Turn it off with `SOURCE_FALLBACK=0` or `/set source_fallback off` to use only the sources you listed.
+
 ### Pixiv
 
 Add `pixiv` to `SOURCES` and set `PIXIV_REFRESH_TOKEN`. Pixiv has no public API, so the bot uses the same mobile-app interface as the `pixivpy` library; this is unofficial and Pixiv can change or block it. Get a refresh token once with a helper such as `gppt` (`get-pixivpy-token`) or the PKCE login script in the `pixivpy` README, then run `/credentials set pixiv_refresh_token YOUR_TOKEN` in the admin DM (your message is deleted) or put it in `.env`. Pixiv may rotate the token; the bot saves the new one in `DATA_DIR/admin_credentials.json`.
