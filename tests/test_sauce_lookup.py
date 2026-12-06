@@ -92,5 +92,26 @@ class GistTests(unittest.TestCase):
         self.assertEqual(m._read_bounded_gist_response(Resp(), 100, "api.github.com"), b"{}")
 
 
+class PixivLinkTests(unittest.TestCase):
+    def test_old_pixiv_file_and_member_illust_links(self):
+        m = load()
+        f = m._extract_source_page_url
+        self.assertEqual(f("http://i2.pixiv.net/img-original/img/2016/01/01/00/00/00/12345678_p0.png"),
+                         "https://www.pixiv.net/artworks/12345678")
+        self.assertEqual(f("http://www.pixiv.net/member_illust.php?mode=medium&illust_id=555666"),
+                         "https://www.pixiv.net/artworks/555666")
+        self.assertEqual(f("https://pbs.twimg.com/media/a.jpg"), "")
+
+    def test_artist_profile_button_when_no_pixiv_link(self):
+        m = load()
+        result = {"engine": "saucenao", "matches": [{
+            "similarity": 90.0, "index_id": 9, "index_name": "Danbooru", "is_nsfw": False, "thumbnail": "",
+            "title": "", "creator": "mako (pixiv24827938)", "characters": "", "material": "", "part": "",
+            "est_time": "", "urls": ["https://danbooru.donmai.us/post/show/1"]}]}
+        _, markup = m.format_result_message(result)
+        urls = [b["url"] for row in markup["inline_keyboard"] for b in row]
+        self.assertIn("https://www.pixiv.net/users/24827938", urls)
+
+
 if __name__ == "__main__":
     unittest.main()

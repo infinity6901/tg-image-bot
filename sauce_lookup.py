@@ -1259,16 +1259,27 @@ def _extract_source_page_url(raw_source: str) -> str:
     s = (raw_source or "").strip()
     if not _is_http_url(s):
         return ""
-    host = (urllib.parse.urlsplit(s).hostname or "").lower()
-    if urllib.parse.urlsplit(s).path.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".webm")) \
-            and "pximg.net" not in host:
+    parts = urllib.parse.urlsplit(s)
+    host = (parts.hostname or "").lower()
+    if host.endswith(("pximg.net", "pixiv.net")) and not parts.path.lower().startswith(("/artworks/", "/en/artworks/")):
+        q = urllib.parse.parse_qs(parts.query)
+        pid = (q.get("illust_id") or q.get("pid") or q.get("id") or [""])[0]
+        if not pid.isdigit():
+            m = _PXIMG_ID_RE.search(parts.path)
+            pid = m.group(1) if m else ""
+        if pid:
+            return f"https://www.pixiv.net/artworks/{pid}"           # also old i1.pixiv.net / img.pixiv.net file links
+        if "/users/" in parts.path or "member.php" in parts.path:
+            return s
+        return ""
+    if parts.path.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".webm")):
         return ""                                  # a direct file link is not a page a person can browse
-    if "pximg.net" in host:
-        m = _PXIMG_ID_RE.search(urllib.parse.urlsplit(s).path)
-        return f"https://www.pixiv.net/artworks/{m.group(1)}" if m else ""
     if any(cdn in host for cdn in ("pbs.twimg.com", "cdn.donmai.us", "img3.gelbooru.com", "files.yande.re")):
         return ""
     return s
+
+
+_PIXIV_ARTIST_RE = re.compile(r"\(pixiv(\d{3,12})\)", re.I)
 
 
 def _url_label(url: str) -> str:
@@ -1386,6 +1397,9 @@ def format_result_message(
                 cand_urls.extend(m["urls"])
             if cached_src_url:
                 cand_urls.append(cached_src_url)
+            pm = _PIXIV_ARTIST_RE.search(str(top.get("creator") or ""))
+            if pm and not any("pixiv.net" in u for u in cand_urls):
+                cand_urls.append(f"https://www.pixiv.net/users/{pm.group(1)}")   # artist profile when no artwork link
             for u in cand_urls:
                 if not _is_http_url(u):
                     continue
