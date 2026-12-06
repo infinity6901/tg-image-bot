@@ -111,5 +111,42 @@ class SourceChainTests(unittest.TestCase):
         self.assertFalse(cfg.source_fallback)
 
 
+class ConfigViewTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = bot.Config()
+        self.state = bot.State(Path(tempfile.mkdtemp()) / "state.json")
+
+    def test_sources_and_variants_pages(self):
+        txt, kb = bot._build_config_view(self.cfg, self.state, "sources")
+        for needle in ("source_fallback", "pixiv_min_bookmarks", "pixiv_albums", "pixiv_tag_map", "variant_sources", "sources"):
+            self.assertIn(needle, txt)
+        vtxt, _ = bot._build_config_view(self.cfg, self.state, "variants")
+        for needle in ("variant_per_day", "variant_hour", "variant_max", "variant_send"):
+            self.assertIn(needle, vtxt)
+        wtxt, _ = bot._build_config_view(self.cfg, self.state, "wallpaper")
+        self.assertNotIn("variant_per_day", wtxt)
+
+    def test_aliases_and_overview(self):
+        for name, marker in (("pixiv", "Sources, Fallback"), ("variant", "Variant Albums"), ("fallback", "Sources, Fallback")):
+            self.assertIn(marker, bot._build_config_view(self.cfg, self.state, name)[0])
+        ov, kb = bot._build_config_view(self.cfg, self.state, "overview")
+        self.assertIn("Sources:", ov)
+        self.assertIn("Variants:", ov)
+        buttons = {b["callback_data"] for row in kb["inline_keyboard"] for b in row}
+        self.assertTrue({"cfg:sources", "cfg:variants"} <= buttons)
+
+    def test_every_category_key_is_settable(self):
+        for cat, keys in bot._SET_CATEGORY_KEYS.items():
+            for k in keys:
+                self.assertIn(k, bot._OVERRIDE_ALIASES.values(), (cat, k))
+        self.assertIn("sources", bot._SET_CATEGORY_KEYS)
+        self.assertIn("variants", bot._SET_CATEGORY_KEYS)
+
+    def test_all_tabs_render(self):
+        for key, _ in bot._CONFIG_TABS:
+            txt, _kb = bot._build_config_view(self.cfg, self.state, key)
+            self.assertTrue(txt)
+
+
 if __name__ == "__main__":
     unittest.main()

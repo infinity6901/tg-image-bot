@@ -6313,10 +6313,12 @@ _CHOICE_OVERRIDE_SPECS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
 
 _SET_CATEGORY_KEYS: Dict[str, List[str]] = {
     "schedule": ["interval", "count", "schedule_slots", "quiet_hours", "daily_limit", "missed_slot_policy", "send_as", "approval_mode", "chat_id", "max_mb", "max_history"],
-    "focus": ["source_fallback", "pixiv_min_bookmarks", "pixiv_allow_ai", "pixiv_albums", "pixiv_album_max", "pixiv_tag_map", "sources", "wp_sources", "bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "mascots", "character_tags", "strict_char"],
+    "focus": ["bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "mascots", "character_tags", "strict_char"],
+    "sources": ["sources", "source_fallback", "wp_sources", "variant_sources", "pixiv_min_bookmarks", "pixiv_allow_ai", "pixiv_albums", "pixiv_album_max", "pixiv_tag_map"],
     "filters": ["rating", "min_score", "min_posts", "require_tags", "exclude_tags", "min_aspect", "max_aspect", "score_weight", "artist_credit"],
     "gender": ["gender", "female_chance", "male_chance", "max_streak", "gender_overrides", "favorites", "fav_chance", "fav_min", "fav_max"],
-    "wallpaper": ["wp_per_day", "wp_hour", "wp_type", "wp_count", "wp_send", "wp_max_mb", "wp_min_px", "variant_per_day", "variant_hour", "variant_max", "variant_send", "variant_sources"],
+    "wallpaper": ["wp_per_day", "wp_hour", "wp_type", "wp_count", "wp_send", "wp_max_mb", "wp_min_px"],
+    "variants": ["variant_per_day", "variant_hour", "variant_max", "variant_send", "variant_sources"],
     "events": ["birthdays", "bday_hour", "bday_message", "bday_count", "custom_birthdays", "hoyolab_official", "hoyolab_birthdays", "hoyolab_calendars", "hoyolab_specials", "hoyolab_wallpapers", "hoyolab_uid", "hoyolab_interval"],
     "system": ["index_posts", "index_ids", "index_pin", "backup_hours", "backup_chat_id", "backup_gist_id", "backup_gist_file"],
 }
@@ -6991,9 +6993,11 @@ def build_dashboard(cfg: Config, hist: History, state: State, banner: str = "") 
 _CONFIG_TABS = [
     ("schedule", "📅 Schedule"),
     ("focus", "🎯 Focus"),
+    ("sources", "🌐 Sources"),
     ("filters", "🔍 Filters"),
     ("gender", "🎲 Gender"),
     ("wallpaper", "🖼 Wallpaper"),
+    ("variants", "🎭 Variants"),
     ("events", "🎂 Events"),
     ("system", "🛠 System"),
     ("overrides", "⚡ Live"),
@@ -7051,18 +7055,37 @@ def _config_keyboard(cfg: Optional[Config] = None, state: Optional[State] = None
                     return {"text": f"{lbl} ✓", "callback_data": f"cset:gender:gender:{gval}", "style": "primary"}
                 return {"text": lbl, "callback_data": f"cset:gender:gender:{gval}"}
             rows.append([_gbtn("random", "🎲 Random"), _gbtn("female", "👩 Female"), _gbtn("male", "👨 Male"), _gbtn("any", "🌐 Any")])
+        elif active == "sources":
+            nb_dn, nb_up = max(0, cfg.pixiv_min_bookmarks - 50), cfg.pixiv_min_bookmarks + 50
+            rows.append([
+                _toggle_btn(f"🔗 Fallback: {'ON' if cfg.source_fallback else 'OFF'}", f"cset:sources:source_fallback:{'off' if cfg.source_fallback else 'on'}", cfg.source_fallback),
+                _toggle_btn(f"📚 Pixiv albums: {'ON' if cfg.pixiv_albums else 'OFF'}", f"cset:sources:pixiv_albums:{'off' if cfg.pixiv_albums else 'on'}", cfg.pixiv_albums),
+                _toggle_btn(f"🤖 Pixiv AI: {'ON' if cfg.pixiv_allow_ai else 'OFF'}", f"cset:sources:pixiv_allow_ai:{'off' if cfg.pixiv_allow_ai else 'on'}", cfg.pixiv_allow_ai),
+            ])
+            rows.append([
+                {"text": f"♥ Pixiv min -50 ({nb_dn})", "callback_data": f"cset:sources:pixiv_min_bookmarks:{nb_dn}"},
+                {"text": f"♥ Pixiv min +50 ({nb_up})", "callback_data": f"cset:sources:pixiv_min_bookmarks:{nb_up}"},
+            ])
+            rows.append([{"text": "🌐 Source list…", "callback_data": "view:sources"}, {"text": "🔑 Credentials", "callback_data": "view:creds"}])
         elif active == "wallpaper":
             next_wt = "mobile" if cfg.wp_type == "pc" else "pc"
             next_ws = "document" if cfg.wp_send == "both" else "both"
-            next_vd = 1 if cfg.variant_per_day == 0 else (2 if cfg.variant_per_day == 1 else 0)
-            next_vs = {"auto": "photo", "photo": "document", "document": "auto"}.get(cfg.variant_send, "auto")
             rows.append([
                 {"text": f"🖥 WP Type: {cfg.wp_type} → {next_wt}", "callback_data": f"cset:wallpaper:wp_type:{next_wt}"},
                 {"text": f"📎 WP Send: {cfg.wp_send} → {next_ws}", "callback_data": f"cset:wallpaper:wp_send:{next_ws}"},
             ])
+        elif active == "variants":
+            next_vd = 1 if cfg.variant_per_day == 0 else (2 if cfg.variant_per_day == 1 else 0)
+            next_vs = {"auto": "photo", "photo": "document", "document": "auto"}.get(cfg.variant_send, "auto")
+            vm_dn, vm_up = max(2, cfg.variant_max - 1), min(10, cfg.variant_max + 1)
             rows.append([
-                {"text": f"🎭 Variants: {cfg.variant_per_day}/day → {next_vd}/day", "callback_data": f"cset:wallpaper:variant_per_day:{next_vd}"},
-                {"text": f"📦 Var Send: {cfg.variant_send} → {next_vs}", "callback_data": f"cset:wallpaper:variant_send:{next_vs}"},
+                {"text": f"🎭 Variants: {cfg.variant_per_day}/day → {next_vd}/day", "callback_data": f"cset:variants:variant_per_day:{next_vd}"},
+                {"text": f"📦 Var Send: {cfg.variant_send} → {next_vs}", "callback_data": f"cset:variants:variant_send:{next_vs}"},
+            ])
+            rows.append([
+                {"text": f"➖ Max {vm_dn}", "callback_data": f"cset:variants:variant_max:{vm_dn}"},
+                {"text": f"➕ Max {vm_up}", "callback_data": f"cset:variants:variant_max:{vm_up}"},
+                {"text": "🎭 Post one now", "callback_data": "act:variant"},
             ])
         elif active == "events":
             next_bd = "off" if cfg.birthdays else "on"
@@ -7082,9 +7105,10 @@ def _config_keyboard(cfg: Optional[Config] = None, state: Optional[State] = None
             rows.append([{"text": "♻️ Reset All Live Overrides", "callback_data": "cset:overrides:_reset:ask", "style": "danger"}])
 
     rows.extend([
-        [_btn("schedule", "📅 Schedule"), _btn("focus", "🎯 Focus"), _btn("filters", "🔍 Filters")],
-        [_btn("gender", "🎲 Gender"), _btn("wallpaper", "🖼 Wallpaper"), _btn("events", "🎂 Events")],
-        [_btn("system", "🛠 System"), _btn("overrides", "⚡ Live Overrides")],
+        [_btn("schedule", "📅 Schedule"), _btn("focus", "🎯 Focus"), _btn("sources", "🌐 Sources")],
+        [_btn("filters", "🔍 Filters"), _btn("gender", "🎲 Gender"), _btn("wallpaper", "🖼 Wallpaper")],
+        [_btn("variants", "🎭 Variants"), _btn("events", "🎂 Events"), _btn("system", "🛠 System")],
+        [_btn("overrides", "⚡ Live Overrides")],
         [{"text": "⬅️ Back to Dashboard", "callback_data": "view:dash"}],
     ])
     return {"inline_keyboard": rows}
@@ -7113,8 +7137,12 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
         sec = "filters"
     elif sec in ("fav", "favs", "favorites"):
         sec = "gender"
-    elif sec in ("wp", "wallpapers", "variant", "variants"):
+    elif sec in ("wp", "wallpapers"):
         sec = "wallpaper"
+    elif sec in ("variant", "variants", "var"):
+        sec = "variants"
+    elif sec in ("source", "src", "pixiv", "fallback", "chain"):
+        sec = "sources"
     elif sec in ("event", "bday", "birthdays", "hoyolab"):
         sec = "events"
     elif sec in ("sys", "backup", "backups", "index"):
@@ -7159,8 +7187,6 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
         lines = [
             "🎯 <b>Config · Focus &amp; Discovery</b>",
             "",
-            f"• <code>sources</code> (<code>SOURCES</code>): <code>{_e(', '.join(cfg.sources))}</code>{_m('sources')} · <code>wp_sources</code>: <code>{_e(', '.join(cfg.wp_sources) if cfg.wp_sources else '(follow SOURCES)')}</code>{_m('wp_sources')}",
-            f"• <code>source_fallback</code> (<code>SOURCE_FALLBACK</code>): <b>{_b(cfg.source_fallback)}</b>{_m('source_fallback')} — <i>when a source has nothing, try the next: Danbooru › Gelbooru › Pixiv › Konachan › Yande.re</i>",
             f"• <code>bot_preset</code> (<code>BOT_PRESET</code>): <b>{_e(cfg.bot_preset)}</b>{_m('bot_preset')} — <i>genshin | series | tags | all | characters</i>",
             f"• <b>Weighted mix</b>: <code>{_e(mix_txt)}</code>",
             f"• <code>series_tags</code> (<code>SERIES_TAGS</code>): <code>{_e(st_txt)}</code>{_m('series_tags')}",
@@ -7173,12 +7199,6 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
             f"• <code>strict_char</code> (<code>STRICT_CHARACTER</code>): <b>{_b(cfg.strict_char)}</b>{_m('strict_char')} — <i>solo character only</i>",
             f"• <code>mascots</code> (<code>MASCOT_TAGS</code>): <code>{_e(', '.join(cfg.mascots) if cfg.mascots else '(none)')}</code>{_m('mascots')}",
             f"• <code>character_tags</code> (<code>CHARACTER_TAGS</code>): <b>{'set' if cfg.base_alias_text.strip() else '(none)'}</b>{_m('character_tags')}",
-            "",
-            "🅿️ <b>Pixiv</b>",
-            f"• <code>pixiv_min_bookmarks</code> (<code>PIXIV_MIN_BOOKMARKS</code>): <b>{cfg.pixiv_min_bookmarks}</b>{_m('pixiv_min_bookmarks')} — <i>0 and up</i>",
-            f"• <code>pixiv_allow_ai</code> (<code>PIXIV_ALLOW_AI</code>): <b>{_b(cfg.pixiv_allow_ai)}</b>{_m('pixiv_allow_ai')} — <i>include AI-generated works</i>",
-            f"• <code>pixiv_albums</code> (<code>PIXIV_ALBUMS</code>): <b>{_b(cfg.pixiv_albums)}</b>{_m('pixiv_albums')} · <code>pixiv_album_max</code>: <b>{cfg.pixiv_album_max}</b>{_m('pixiv_album_max')} — <i>2..10 pages per album</i>",
-            f"• <code>pixiv_tag_map</code> (<code>PIXIV_TAG_MAP</code>): <b>{len(cfg.pixiv_tag_map)}</b> custom name(s){_m('pixiv_tag_map')} — <i>e.g. <code>furina=フリーナ; hu tao=胡桃</code></i>",
             "",
             "<b>Commands:</b> <code>/focus</code> · <code>/focus add series honkai:_star_rail 2, series chainsaw_man 3</code> · <code>/tag &lt;query&gt;</code>",
         ]
@@ -7224,14 +7244,38 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
             f"• <code>wp_max_mb</code> (<code>WALLPAPER_MAX_MB</code>): <b>{cfg.wp_max_bytes / 1048576:g} MB</b>{_m('wp_max_mb')} — <i>0.5..50</i>",
             f"• <code>wp_min_px</code> (<code>WALLPAPER_MIN_PX</code>): <b>{cfg.wp_min_px} px</b>{_m('wp_min_px')} — <i>min long side</i>",
             "",
-            "🎭 <b>Paired Variant Albums</b> <i>(independent schedule; follows universal focus, rating &amp; gender)</i>",
+            "<b>Commands:</b> <code>/wallpaper pc</code> · <code>/set wp_per_day 2</code> · <code>/set wp_hour 18:00</code>",
+        ]
+    elif sec == "variants":
+        lines = [
+            "🎭 <b>Config · Paired Variant Albums</b>",
+            "",
             f"• <code>variant_per_day</code> (<code>VARIANT_PER_DAY</code>): <b>{cfg.variant_per_day}</b>/day{_m('variant_per_day')} — <i>0..12 (0=off)</i>",
             f"• <code>variant_hour</code> (<code>VARIANT_HOUR</code>): <b>{_fmt_clock(cfg.variant_minute)}</b>{_m('variant_hour')} — <i>24h or am/pm</i>",
             f"• <code>variant_max</code> (<code>VARIANT_MAX</code>): <b>{cfg.variant_max}</b>{_m('variant_max')} — <i>2..10 images/album</i>",
             f"• <code>variant_send</code> (<code>VARIANT_SEND</code>): <b>{_e(cfg.variant_send)}</b>{_m('variant_send')} — <i>auto | photo | document</i>",
             f"• <code>variant_sources</code> (<code>VARIANT_SOURCES</code>): <code>{_e(', '.join(cfg.variant_sources) if cfg.variant_sources else '(follow SOURCES)')}</code>{_m('variant_sources')}",
             "",
-            "<b>Commands:</b> <code>/wallpaper pc</code> · <code>/variant [char|tag]</code> · <code>/set variant_per_day 2</code> · <code>/set variant_hour 18:00</code>",
+            "• Pixiv works with several pages count as variants too (<code>pixiv_albums</code> under 🌐 Sources).",
+            "",
+            "<b>Commands:</b> <code>/variant [char|tag] [from source]</code> · <code>/set variant_per_day 2</code> · <code>/set variant_hour 18:00</code> · <code>/set variant_max 4</code>",
+        ]
+    elif sec == "sources":
+        lines = [
+            "🌐 <b>Config · Sources, Fallback &amp; Pixiv</b>",
+            "",
+            f"• <code>sources</code> (<code>SOURCES</code>): <code>{_e(', '.join(cfg.sources))}</code>{_m('sources')} · <code>wp_sources</code>: <code>{_e(', '.join(cfg.wp_sources) if cfg.wp_sources else '(follow SOURCES)')}</code>{_m('wp_sources')}",
+            f"• <code>source_fallback</code> (<code>SOURCE_FALLBACK</code>): <b>{_b(cfg.source_fallback)}</b>{_m('source_fallback')} — <i>when a source has nothing, try the next: Danbooru › Gelbooru › Pixiv › Konachan › Yande.re</i>",
+            f"• <code>variant_sources</code> (<code>VARIANT_SOURCES</code>): <code>{_e(', '.join(cfg.variant_sources) if cfg.variant_sources else '(follow SOURCES)')}</code>{_m('variant_sources')}",
+            f"• Pixiv token: <b>{'set' if cfg.pixiv_refresh_token else 'not set'}</b> <i>(<code>/credentials set pixiv_refresh_token ...</code>)</i>",
+            "",
+            f"• <code>pixiv_min_bookmarks</code> (<code>PIXIV_MIN_BOOKMARKS</code>): <b>{cfg.pixiv_min_bookmarks}</b>{_m('pixiv_min_bookmarks')} — <i>0 and up</i>",
+            f"• <code>pixiv_allow_ai</code> (<code>PIXIV_ALLOW_AI</code>): <b>{_b(cfg.pixiv_allow_ai)}</b>{_m('pixiv_allow_ai')} — <i>include AI-generated works</i>",
+            f"• <code>pixiv_albums</code> (<code>PIXIV_ALBUMS</code>): <b>{_b(cfg.pixiv_albums)}</b>{_m('pixiv_albums')} · <code>pixiv_album_max</code>: <b>{cfg.pixiv_album_max}</b>{_m('pixiv_album_max')} — <i>2..10 pages per album</i>",
+            f"• <code>pixiv_tag_map</code> (<code>PIXIV_TAG_MAP</code>): <b>{len(cfg.pixiv_tag_map)}</b> custom name(s){_m('pixiv_tag_map')} — <i>e.g. <code>furina=フリーナ; hu tao=胡桃</code></i>",
+            "",
+            "",
+            "<b>Commands:</b> <code>/sources</code> · <code>/sources add pixiv</code> · <code>/post from pixiv</code> · <code>/set source_fallback off</code> · <code>/set pixiv_min_bookmarks 50</code>",
         ]
     elif sec == "events":
         cb_txt = ", ".join(f"{k}={v}" for k, v in sorted(cfg.custom_birthdays.items())[:6]) if cfg.custom_birthdays else "(none)"
@@ -7294,8 +7338,10 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
             f"• <b>Focus:</b> <b>{_e(cfg.bot_preset)}</b> ({_e(', '.join(cfg.series_tags) or ', '.join(cfg.search_tags) or 'all')}) · Profile: <b>{_e(cfg.active_profile)}</b>",
             f"• <b>Schedule:</b> <b>{cfg.interval}m</b> · Batch: <b>{cfg.count}</b> · Slots: <b>{len(cfg.schedule_slots) or 'off'}</b> · Quiet: <b>{_e(qh_txt)}</b>",
             f"• <b>Filters:</b> Rating <b>{_e(ratings_txt)}</b> · Score ≥ <b>{cfg.min_score}</b> · MinPosts <b>{cfg.min_posts}</b> · Aspect <b>{cfg.min_aspect:g}–{cfg.max_aspect:g}</b>",
+            f"• <b>Sources:</b> <b>{_e(' › '.join(_source_chain(cfg, list(cfg.sources))))}</b> (fallback <b>{_b(cfg.source_fallback)}</b>) · Pixiv ≥ <b>{cfg.pixiv_min_bookmarks}</b> ♥ · Albums <b>{_b(cfg.pixiv_albums)}</b>",
             f"• <b>Gender &amp; Favs:</b> <b>{_e(cfg.gender)}</b> ({cfg.female_chance}% F) · Streak ≤ <b>{cfg.gender_max_streak or '∞'}</b> · Favs <b>{len(cfg.favorites)}</b>",
             f"• <b>Wallpaper &amp; Events:</b> WP <b>{cfg.wp_per_day}/day ({_e(cfg.wp_type)})</b> · Birthdays <b>{_b(cfg.birthdays)}</b> · HoYoLAB <b>{_b(cfg.hoyolab_official)}</b>",
+            f"• <b>Variants:</b> <b>{cfg.variant_per_day}/day</b> (max {cfg.variant_max}) · Hashtags <code>{_e(cfg.default_hashtags or cfg.hashtags or '(none)')}</code> · Credit <b>{_b(cfg.artist_credit)}</b>",
             f"• <b>Delivery:</b> <b>{_e(cfg.send_as)}</b> (≤{cfg.max_bytes / 1048576:g} MB) · Approval <b>{_e(cfg.approval_mode)}</b> · Daily limit <b>{cfg.daily_limit or 'off'}</b>",
             "",
             "Tap a category below for every setting, allowed values, and quick toggles.",
