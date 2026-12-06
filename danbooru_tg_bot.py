@@ -648,13 +648,14 @@ def _tag_to_hashtag(tag: str) -> str:
     return f"#{clean}" if clean else ""
 
 
-VALID_SOURCES = ("danbooru", "yandere", "konachan", "gelbooru", "wallhaven")
+VALID_SOURCES = ("danbooru", "yandere", "konachan", "gelbooru", "wallhaven", "pixiv")
 _SOURCE_ALIASES = {
     "dan": "danbooru", "danbooru": "danbooru",
     "yan": "yandere", "yandere": "yandere", "yande.re": "yandere",
     "kona": "konachan", "konachan": "konachan",
     "gel": "gelbooru", "gelbooru": "gelbooru",
     "wh": "wallhaven", "wallhaven": "wallhaven", "wallheaven": "wallhaven",
+    "pix": "pixiv", "pixiv": "pixiv",
 }
 
 
@@ -664,7 +665,7 @@ def _norm_source(name: str) -> str:
 
 def _source_fallback_order(sources: List[str]) -> List[str]:
     """Keep Danbooru primary; prefer Gelbooru, then Konachan, for fallback searches."""
-    priority = {"danbooru": 0, "gelbooru": 1, "konachan": 2, "yandere": 3, "wallhaven": 4}
+    priority = {"danbooru": 0, "gelbooru": 1, "konachan": 2, "yandere": 3, "pixiv": 4, "wallhaven": 5}
     normalized = list(dict.fromkeys(_norm_source(source) for source in sources if _norm_source(source)))
     return sorted(normalized, key=lambda source: priority.get(source, len(priority)))
 
@@ -691,6 +692,7 @@ _ADMIN_CREDENTIAL_ATTRIBUTES = {
     "konachan_url": "konachan_url",
     "wallhaven_api_key": "wallhaven_api_key",
     "wallhaven_url": "wallhaven_url",
+    "pixiv_refresh_token": "pixiv_refresh_token",
 }
 _ADMIN_CREDENTIAL_ENV = {
     "danbooru_login": "DANBOORU_LOGIN",
@@ -705,6 +707,7 @@ _ADMIN_CREDENTIAL_ENV = {
     "konachan_url": "KONACHAN_URL",
     "wallhaven_api_key": "WALLHAVEN_API_KEY",
     "wallhaven_url": "WALLHAVEN_URL",
+    "pixiv_refresh_token": "PIXIV_REFRESH_TOKEN",
 }
 
 
@@ -908,6 +911,10 @@ class Config:
         self.gelbooru_user_id = (e("GELBOORU_USER_ID") or "").strip()
         self.gelbooru_api_key = (e("GELBOORU_API_KEY") or "").strip()
         self.wallhaven_api_key = (e("WALLHAVEN_API_KEY") or "").strip()
+        self.pixiv_refresh_token = (e("PIXIV_REFRESH_TOKEN") or "").strip()
+        self.pixiv_min_bookmarks = env_int("PIXIV_MIN_BOOKMARKS", 200, 0, 10 ** 7)
+        self.pixiv_allow_ai = (e("PIXIV_ALLOW_AI") or "0").strip().lower() in ("1", "true", "yes", "on")
+        self.pixiv_tag_map = parse_pixiv_tag_map(e("PIXIV_TAG_MAP") or "")
         self.sources = parse_sources_list(e("SOURCES") or "danbooru") or ["danbooru"]
         self.wp_sources = parse_sources_list(e("WALLPAPER_SOURCES") or "")
         self.credentials_path = self.data_dir / "admin_credentials.json"
@@ -1054,6 +1061,8 @@ def _source_download_headers(cfg: Config, url: str) -> Dict[str, str]:
         return {"User-Agent": UA, "Accept": _ACCEPT_IMAGE, "Referer": cfg.gelbooru_url + "/"}
     if "wallhaven" in host:
         return {"User-Agent": UA, "Accept": _ACCEPT_IMAGE, "Referer": cfg.wallhaven_url + "/"}
+    if "pximg.net" in host:
+        return {"User-Agent": UA, "Accept": _ACCEPT_IMAGE, "Referer": "https://www.pixiv.net/"}
     return _danbooru_headers(cfg, _ACCEPT_IMAGE)
 
 
@@ -2442,7 +2451,7 @@ def _probe_other_sources(cfg: Config, tag: str) -> Optional[Tuple[int, int, int]
     """(posts, girls, boys) from a sample of 40 posts on the first non-Danbooru source that has the tag.
     Used when Danbooru can't count or search a tag (paywalled/restricted). None if no other source answers."""
     for src in _source_fallback_order(list(cfg.sources)):
-        if src in ("danbooru", "wallhaven"):
+        if src in _NO_TAG_COUNT_SOURCES:
             continue
         try:
             rows = fetch_source_posts(cfg, src, tag)
@@ -2601,7 +2610,7 @@ def get_characters(cfg: Config) -> Dict[str, dict]:
         return _fallback_groups()
 
     probed: Dict[str, Tuple[int, int, int]] = {}
-    if any(s_ != "danbooru" and s_ != "wallhaven" for s_ in cfg.sources):
+    if any(s_ not in _NO_TAG_COUNT_SOURCES for s_ in cfg.sources):
         missing = [t for t in all_tags if counts.get(t, 0) < cfg.min_posts][:30]
         for t in missing:                                 # Danbooru has no usable count: ask another source
             res = _probe_other_sources(cfg, t)
@@ -2645,7 +2654,7 @@ def get_characters(cfg: Config) -> Dict[str, dict]:
         except Exception as exc:
             fails += 1
             log(f"[WARN] gender lookup failed for {top}: {exc}")
-        if not (girls or boys) and any(x not in ("danbooru", "wallhaven") for x in cfg.sources):
+        if not (girls or boys) and any(x not in _NO_TAG_COUNT_SOURCES for x in cfg.sources):
             res = probed.get(top) or _probe_other_sources(cfg, top)     # Danbooru can't tell: sample another source
             if res:
                 _, girls, boys = res
@@ -2891,7 +2900,8 @@ def _http_get_json(url: str, headers: Dict[str, str], retries: int = 2):
 
 # Post IDs are only unique per booru. Non-Danbooru posts get a source-scoped numeric ID so that history,
 # `claimed` sets, temp file names and queue IDs never collide; the real ID stays in "_raw_id".
-_SOURCE_ID_OFFSET = {"yandere": 2 * 10 ** 12, "konachan": 3 * 10 ** 12, "gelbooru": 4 * 10 ** 12}
+_SOURCE_ID_OFFSET = {"yandere": 2 * 10 ** 12, "konachan": 3 * 10 ** 12, "gelbooru": 4 * 10 ** 12, "pixiv": 5 * 10 ** 12}
+_NO_TAG_COUNT_SOURCES = ("danbooru", "wallhaven", "pixiv")   # cannot sample booru tags / counts from these
 
 
 def _scoped_post_id(source: str, raw_id: int) -> int:
@@ -2941,6 +2951,8 @@ def post_url_for(cfg: Config, post: dict) -> str:
         return f"{cfg.gelbooru_url}/index.php?page=post&s=view&id={raw}"
     if src == "wallhaven":
         return f"{cfg.wallhaven_url}/w/{raw}"
+    if src == "pixiv":
+        return f"https://www.pixiv.net/artworks/{raw}"
     return f"{cfg.danbooru}/posts/{raw}"
 
 
@@ -3191,6 +3203,226 @@ def _fetch_wallhaven_posts(cfg: Config, query_tag: str, wp_kind: str = "") -> Li
     return out
 
 
+# ---- Pixiv (mobile app API; needs a refresh token) ----------------------------------------
+_PIXIV_AUTH_URL = "https://oauth.secure.pixiv.net/auth/token"
+_PIXIV_API = "https://app-api.pixiv.net"
+_PIXIV_CLIENT_ID = "MOBrBDS8blbauoSck0ZfDbtuzpyT"
+_PIXIV_CLIENT_SECRET = "lsACyCD94FhDUtGTXi3QzcFE2uU1hqtDaKeqrdwj"
+_PIXIV_HASH_SECRET = "28c1fdd170a5204386cb1313c7077b34f83e4aaf4aa829ce78c231e05b0bae2c"
+_PIXIV_UA = "PixivAndroidApp/5.0.234 (Android 11; Pixel 5)"
+_PIXIV_TOKEN: Dict[str, object] = {"access": "", "expires": 0.0, "for": ""}
+_PIXIV_SERIES = {
+    "genshin_impact": "原神", "honkai:_star_rail": "崩壊:スターレイル", "honkai_impact_3rd": "崩壊3rd",
+    "zenless_zone_zero": "ゼンレスゾーンゼロ", "wuthering_waves": "鳴潮", "blue_archive": "ブルーアーカイブ",
+    "chainsaw_man": "チェンソーマン", "arknights": "アークナイツ", "azur_lane": "アズールレーン",
+    "kimetsu_no_yaiba": "鬼滅の刃", "jujutsu_kaisen": "呪術廻戦", "spy_x_family": "SPY×FAMILY",
+    "touhou": "東方Project", "hololive": "ホロライブ", "vocaloid": "VOCALOID",
+}
+_PIXIV_GENERIC = {"1girl": "女の子", "1boy": "男の子", "solo": "ソロ"}
+_PIXIV_NAMES = {
+    "albedo": "アルベド", "alhaitham": "アルハイゼン", "amber": "アンバー", "arataki itto": "荒瀧一斗",
+    "arlecchino": "アルレッキーノ", "baizhu": "白朮", "barbara": "バーバラ", "beidou": "北斗", "bennett": "ベネット",
+    "candace": "カンディス", "charlotte": "シャルロット", "chevreuse": "シュヴルーズ", "chiori": "千織",
+    "chongyun": "重雲", "citlali": "シトラリ", "clorinde": "クロリンデ", "collei": "コレイ", "cyno": "セノ",
+    "dehya": "ディシア", "diluc": "ディルック", "diona": "ディオナ", "dori": "ドリー", "eula": "エウルア",
+    "faruzan": "ファルザン", "fischl": "フィッシュル", "freminet": "フレミネ", "furina": "フリーナ",
+    "gaming": "嘉明", "ganyu": "甘雨", "gorou": "ゴロー", "hu tao": "胡桃", "jean": "ジン",
+    "kaedehara kazuha": "楓原万葉", "kaeya": "ガイア", "kamisato ayaka": "神里綾華", "kamisato ayato": "神里綾人",
+    "kaveh": "カーヴェ", "keqing": "刻晴", "kinich": "キィニチ", "kirara": "綺良々", "klee": "クレー",
+    "kujou sara": "九条裟羅", "kuki shinobu": "久岐忍", "layla": "レイラ", "lisa": "リサ", "lynette": "リネット",
+    "lyney": "リネ", "mavuika": "マヴイカ", "mika": "ミカ", "mona": "モナ", "mualani": "ムアラニ",
+    "nahida": "ナヒーダ", "navia": "ナヴィア", "neuvillette": "ヌヴィレット", "nilou": "ニィロウ",
+    "ningguang": "凝光", "noelle": "ノエル", "qiqi": "七七", "raiden shogun": "雷電将軍", "razor": "レザー",
+    "rosaria": "ロサリア", "sangonomiya kokomi": "珊瑚宮心海", "sayu": "早柚", "shenhe": "申鶴",
+    "shikanoin heizou": "鹿野院平蔵", "sigewinne": "シグウィン", "skirk": "スカーク", "sucrose": "スクロース",
+    "tartaglia": "タルタリヤ", "thoma": "トーマ", "tighnari": "ティナリ", "venti": "ウェンティ",
+    "wanderer": "放浪者", "wriothesley": "リオセスリ", "xiangling": "香菱", "xianyun": "閑雲", "xiao": "魈",
+    "xilonen": "シロネン", "xingqiu": "行秋", "xinyan": "辛炎", "yae miko": "八重神子", "yanfei": "烟緋",
+    "yelan": "夜蘭", "yoimiya": "宵宮", "yun jin": "雲菫", "zhongli": "鍾離", "dainsleif": "ダインスレイヴ",
+    "dottore": "ドットーレ", "katheryne": "キャサリン", "paimon": "パイモン", "pantalone": "パンタローネ",
+    "escoffier": "エスコフィエ", "emilie": "エミリエ", "ororon": "オロルン", "sethos": "セトス",
+    "sandrone": "サンドローネ", "chasca": "チャスカ", "iansan": "イアンサン", "ineffa": "イネファ",
+    "varesa": "ヴァレサ", "kachina": "カチーナ", "lauma": "ラウマ", "aino": "アイノ",
+}
+
+
+def parse_pixiv_tag_map(raw: str) -> Dict[str, str]:
+    """PIXIV_TAG_MAP='furina=フリーナ;hu tao=胡桃' -> {'furina': 'フリーナ', 'hu tao': '胡桃'}."""
+    out: Dict[str, str] = {}
+    for part in re.split(r"[;\n]+", raw or ""):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip() and v.strip():
+                out[k.strip().lower().replace("_", " ")] = v.strip()
+    return out
+
+
+def _pixiv_word(cfg: Config, query_tag: str, narrow: str = "") -> str:
+    """Turn a booru-style tag into a Pixiv search word (AND-joined with spaces)."""
+    parts: List[str] = []
+    for tok in (query_tag or "").split():
+        base, _, series = tok.partition("_(")
+        series = series.rstrip(")")
+        key = base.replace("_", " ").strip().lower()
+        if not key:
+            continue
+        if tok in _PIXIV_SERIES:
+            parts.append(_PIXIV_SERIES[tok])
+        elif key in _PIXIV_GENERIC and not series:
+            parts.append(_PIXIV_GENERIC[key])
+        else:
+            jp = cfg.pixiv_tag_map.get(key) or _PIXIV_NAMES.get(key)
+            if jp:
+                parts.append(jp)                                      # a Japanese name is specific enough
+            else:
+                parts.append(base.replace("_", " ").strip() + (" " + _PIXIV_SERIES[series] if series in _PIXIV_SERIES else ""))
+    if narrow in _PIXIV_GENERIC and _PIXIV_GENERIC[narrow] not in parts:
+        parts.append(_PIXIV_GENERIC[narrow])
+    return " ".join(p for p in parts if p).strip()
+
+
+def _pixiv_access_token(cfg: Config, force: bool = False) -> str:
+    if not cfg.pixiv_refresh_token:
+        raise RuntimeError("Pixiv needs PIXIV_REFRESH_TOKEN (or /credentials set pixiv_refresh_token ...)")
+    now = time.time()
+    if (not force and _PIXIV_TOKEN["access"] and float(_PIXIV_TOKEN["expires"]) > now + 60
+            and _PIXIV_TOKEN["for"] == cfg.pixiv_refresh_token):
+        return str(_PIXIV_TOKEN["access"])
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+    body = urllib.parse.urlencode({
+        "client_id": _PIXIV_CLIENT_ID, "client_secret": _PIXIV_CLIENT_SECRET,
+        "grant_type": "refresh_token", "refresh_token": cfg.pixiv_refresh_token,
+        "get_secure_url": "1", "include_policy": "true",
+    }).encode()
+    req = urllib.request.Request(_PIXIV_AUTH_URL, data=body, headers={
+        "User-Agent": _PIXIV_UA, "App-OS": "android", "App-OS-Version": "11", "App-Version": "5.0.234",
+        "X-Client-Time": stamp,
+        "X-Client-Hash": hashlib.md5((stamp + _PIXIV_HASH_SECRET).encode()).hexdigest(),
+        "Content-Type": "application/x-www-form-urlencoded",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = str(json.loads(exc.read().decode("utf-8")).get("error") or "")
+        except Exception:
+            pass
+        raise RuntimeError(f"Pixiv login failed (HTTP {exc.code}{' ' + detail if detail else ''}); the refresh token may be invalid or revoked") from None
+    resp = data.get("response") if isinstance(data, dict) else None
+    tok = str((resp or {}).get("access_token") or "")
+    if not tok:
+        raise RuntimeError("Pixiv login returned no access token")
+    _PIXIV_TOKEN.update({"access": tok, "expires": now + int((resp or {}).get("expires_in") or 3600),
+                         "for": cfg.pixiv_refresh_token})
+    new_rt = str((resp or {}).get("refresh_token") or "")
+    if new_rt and new_rt != cfg.pixiv_refresh_token:                  # Pixiv rotated the token: keep the new one
+        try:
+            _save_admin_credential(cfg, "pixiv_refresh_token", new_rt)
+            _PIXIV_TOKEN["for"] = new_rt
+        except Exception as exc:
+            log(f"[WARN] could not store the rotated Pixiv refresh token: {exc}")
+    return tok
+
+
+def _pixiv_synth_tags(illust: dict) -> Tuple[str, str]:
+    """(tag_string, copyright_string) built from Pixiv's Japanese + translated tags."""
+    names: List[str] = []
+    for t in illust.get("tags") or []:
+        if not isinstance(t, dict):
+            continue
+        for key in ("name", "translated_name"):
+            v = str(t.get(key) or "").strip()
+            if v:
+                names.append(v)
+    low = {n.lower() for n in names}
+    out = [n.lower().replace(" ", "_") for n in names]
+    if low & {"solo", "ソロ", "1人", "一人"}:
+        out.append("solo")
+    if low & {"女の子", "1girl", "girl", "少女", "美少女", "女の子"}:
+        out.append("1girl")
+    if low & {"男の子", "1boy", "boy", "少年"}:
+        out.append("1boy")
+    return " ".join(dict.fromkeys(out)), ""
+
+
+def _fetch_pixiv_posts(cfg: Config, query_tag: str, narrow: str = "") -> List[dict]:
+    """Search Pixiv illustrations (app API) and normalize to Danbooru shape. Needs a refresh token."""
+    word = _pixiv_word(cfg, query_tag, narrow)
+    if not word:
+        return []
+    r_set = set(cfg.ratings) if cfg.ratings else {"g", "s", "q", "e"}
+    for attempt in (0, 1):
+        token = _pixiv_access_token(cfg, force=bool(attempt))
+        offset = random.randrange(0, 40) * 30 if attempt == 0 else 0
+        params = {
+            "word": word, "search_target": "partial_match_for_tags", "sort": "date_desc",
+            "include_translated_tag_results": "true", "search_ai_type": "1" if cfg.pixiv_allow_ai else "0",
+            "offset": str(offset), "filter": "for_ios",
+        }
+        headers = {"User-Agent": _PIXIV_UA, "App-OS": "android", "App-OS-Version": "11", "App-Version": "5.0.234",
+                   "Accept-Language": "en-US", "Authorization": f"Bearer {token}"}
+        try:
+            data = _http_get_json(f"{_PIXIV_API}/v1/search/illust?{urllib.parse.urlencode(params)}", headers)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 401) and attempt == 0:
+                _PIXIV_TOKEN["expires"] = 0.0                       # token expired early: log in again once
+                continue
+            raise
+        rows = data.get("illusts", []) if isinstance(data, dict) else []
+        if rows or offset == 0:
+            break                                                    # random page was past the end: retry from page 1
+    out: List[dict] = []
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict) or not r.get("id") or str(r.get("type") or "illust") != "illust":
+            continue
+        if not cfg.pixiv_allow_ai and int(r.get("illust_ai_type") or 0) == 2:
+            continue
+        marks = int(r.get("total_bookmarks") or 0)
+        if marks < cfg.pixiv_min_bookmarks:
+            continue
+        x_restrict = int(r.get("x_restrict") or 0)
+        sanity = int(r.get("sanity_level") or 2)
+        rating = "e" if x_restrict else ("g" if sanity <= 2 else ("s" if sanity <= 4 else "q"))
+        if rating not in r_set:
+            continue
+        iu = r.get("image_urls") if isinstance(r.get("image_urls"), dict) else {}
+        single = r.get("meta_single_page") if isinstance(r.get("meta_single_page"), dict) else {}
+        pages = r.get("meta_pages") if isinstance(r.get("meta_pages"), list) else []
+        orig = str(single.get("original_image_url") or "")
+        if not orig and pages and isinstance(pages[0], dict):
+            orig = str((pages[0].get("image_urls") or {}).get("original") or "")
+        large = str(iu.get("large") or iu.get("medium") or orig)
+        furl = orig or large
+        ext = Path(urllib.parse.urlparse(furl).path).suffix.lstrip(".").lower() or "jpg"
+        user = r.get("user") if isinstance(r.get("user"), dict) else {}
+        tag_string, _ = _pixiv_synth_tags(r)
+        pid = int(r["id"])
+        out.append({
+            "id": _scoped_post_id("pixiv", pid),
+            "_raw_id": str(pid),
+            "md5": f"px:{pid}",
+            "file_ext": ext,
+            "file_size": 0,
+            "file_url": furl,
+            "large_file_url": large,
+            "image_width": int(r.get("width") or 0),
+            "image_height": int(r.get("height") or 0),
+            "rating": rating,
+            "score": marks,
+            "tag_string": tag_string,
+            "tag_string_character": "",
+            "tag_string_copyright": "",
+            "tag_string_artist": str(user.get("account") or user.get("name") or "").lower().replace(" ", "_"),
+            "is_deleted": False,
+            "is_banned": False,
+            "_source": "pixiv",
+            "_post_url": f"https://www.pixiv.net/artworks/{pid}",
+        })
+    return out
+
+
 _DAN_REFUSED: Dict[str, float] = {}       # tag -> time until which Danbooru is skipped (it refused the search)
 _DAN_REFUSED_TTL = 6 * 3600
 
@@ -3220,6 +3452,8 @@ def fetch_source_posts(cfg: Config, source: str, query_tag: str, narrow: str = "
         return _fetch_gelbooru_posts(cfg, query_tag, narrow, pfilters, batch_gender)
     if src_name == "wallhaven":
         return _fetch_wallhaven_posts(cfg, query_tag, wp_kind=wp_kind)
+    if src_name == "pixiv":
+        return _fetch_pixiv_posts(cfg, query_tag, narrow)
     return []
 
 
@@ -3358,7 +3592,7 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
         if artists & excl_artists:
             return no("excluded_artist")
     tags = set(str(post.get("tag_string") or "").lower().split())
-    if str(post.get("_source") or "danbooru") != "wallhaven":
+    if str(post.get("_source") or "danbooru") not in ("wallhaven", "pixiv"):
         need_series = list(required_series or []) or (list(cfg.series_tags) if series_check and series_enforced(cfg) else [])
         post_cps = str(post.get("tag_string_copyright") or "").lower().split()
         if need_series and not copyright_matches(post_cps, need_series):
@@ -3402,8 +3636,8 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
             return no("strict_other_char")                                  # another character is tagged in this post
     if excl & tags:
         return no("excluded_tag")
-    if str(post.get("_source") or "") == "wallhaven":
-        return True               # Wallhaven search JSON omits booru tags like 'solo'
+    if str(post.get("_source") or "") in ("wallhaven", "pixiv"):
+        return True               # these sources have no reliable booru tags like 'solo'
     if not req <= tags:
         return no("missing_required_tag")
     return True
@@ -4081,7 +4315,7 @@ _RATING_ORDER = {"g": 0, "s": 1, "q": 2, "e": 3}
 
 
 def _has_variants(post: dict) -> bool:
-    if str(post.get("_source") or "danbooru") == "wallhaven":
+    if str(post.get("_source") or "danbooru") in ("wallhaven", "pixiv"):
         return False
     return bool(post.get("parent_id") or post.get("has_children"))
 
@@ -4294,7 +4528,7 @@ def run_variant(
         pfilters = profile_filters(cfg, prof)
         claimed: Set[int] = set()
         raw_srcs = [source_override] if source_override else (list(cfg.variant_sources) or list(cfg.sources) or ["danbooru"])
-        active_sources = [s for s in raw_srcs if s != "wallhaven"] or ["danbooru"]
+        active_sources = [s for s in raw_srcs if s not in ("wallhaven", "pixiv")] or ["danbooru"]
 
         picked: List[Picked] = []
         if query_override.strip():
@@ -5782,7 +6016,7 @@ _ENV_ONLY_KEYS = {
     "telegram_bot_token", "token", "admin_user_id", "admin_ids",
     "danbooru_login", "danbooru_api_key", "login", "api_key",
     "gelbooru_user_id", "gelbooru_api_key", "konachan_login", "konachan_api_key",
-    "konachan_password_hash", "wallhaven_api_key",
+    "konachan_password_hash", "wallhaven_api_key", "pixiv_refresh_token",
     "github_token", "self_update", "self_update_url", "self_update_sha256",
     "self_update_hours", "data_dir", "port", "run_mode", "publish",
     "telegram_api", "danbooru_url", "tz",
@@ -7156,6 +7390,7 @@ def _build_sources_view(cfg: Config, state: State) -> Tuple[str, dict]:
         ("konachan", "Konachan", "desktop & widescreen wallpapers"),
         ("gelbooru", "Gelbooru", "huge catalog (optional GELBOORU_API_KEY)"),
         ("wallhaven", "Wallhaven", "curated PC/mobile wallpapers (optional WALLHAVEN_API_KEY)"),
+        ("pixiv", "Pixiv", "artist illustrations (needs PIXIV_REFRESH_TOKEN; no variants)"),
     ]
     rows = [
         f"{'✅' if k in active else '⬜'} <b>{lbl}</b> (<code>{k}</code>) — <i>{desc}</i>"
@@ -7581,11 +7816,12 @@ def _build_credentials_view(cfg: Config) -> str:
         "konachan_login": "Konachan login", "konachan_api_key": "Konachan API key",
         "konachan_password_hash": "Konachan password hash", "konachan_url": "Konachan URL",
         "wallhaven_api_key": "Wallhaven API key", "wallhaven_url": "Wallhaven URL",
+        "pixiv_refresh_token": "Pixiv refresh token",
     }
     rows = ["🔐 <b>Source API settings</b>"]
     for key, label in labels.items():
         value = str(getattr(cfg, _ADMIN_CREDENTIAL_ATTRIBUTES[key], "") or "")
-        secret = "key" in key or "password_hash" in key
+        secret = "key" in key or "password_hash" in key or "token" in key
         if not value:
             shown = "❌ not set"
         elif secret:
@@ -7627,8 +7863,8 @@ _ENV_GROUPS: List[Tuple[str, str, List[str]]] = [
                              "HOYOLAB_BIRTHDAYS", "HOYOLAB_CALENDARS", "HOYOLAB_SPECIALS", "HOYOLAB_WALLPAPERS", "HOYOLAB_UID",
                              "HOYOLAB_INTERVAL_MINUTES"]),
     ("keys", "🔐 Source keys", ["DANBOORU_LOGIN", "DANBOORU_API_KEY", "GELBOORU_USER_ID", "GELBOORU_API_KEY", "KONACHAN_LOGIN",
-                                "KONACHAN_API_KEY", "KONACHAN_PASSWORD_HASH", "WALLHAVEN_API_KEY", "GITHUB_TOKEN"]),
-    ("infra", "🛠 Infra & updates", ["DANBOORU_URL", "GELBOORU_URL", "KONACHAN_URL", "YANDERE_URL", "WALLHAVEN_URL", "TELEGRAM_API",
+                                "KONACHAN_API_KEY", "KONACHAN_PASSWORD_HASH", "WALLHAVEN_API_KEY", "PIXIV_REFRESH_TOKEN", "GITHUB_TOKEN"]),
+    ("infra", "🛠 Infra & updates", ["DANBOORU_URL", "GELBOORU_URL", "KONACHAN_URL", "YANDERE_URL", "WALLHAVEN_URL", "PIXIV_MIN_BOOKMARKS", "PIXIV_ALLOW_AI", "PIXIV_TAG_MAP", "TELEGRAM_API",
                                       "SELF_UPDATE", "SELF_UPDATE_URL", "SELF_UPDATE_HOURS", "SELF_UPDATE_SHA256", "DATA_DIR", "PORT",
                                       "RUN_MODE", "BACKUP_INTERVAL_HOURS", "BACKUP_GIST_ID", "BACKUP_GIST_FILE", "BACKUP_CHAT_ID",
                                       "INDEX_POSTS", "INDEX_PIN", "INDEX_MESSAGE_IDS", "SAUCE_LOOKUP_ENABLED", "SAUCE_DB_PATH"]),
@@ -7701,7 +7937,7 @@ def _health_report(cfg: Config) -> str:
     active = set(cfg.sources)
     for src in VALID_SOURCES:
         t1 = time.time()
-        tag = "anime" if src == "wallhaven" else "solo"
+        tag = "anime" if src == "wallhaven" else ("原神" if src == "pixiv" else "solo")
         flag = "" if src in active else " <i>(disabled)</i>"
         try:
             posts = fetch_source_posts(cfg, src, tag, wp_kind="pc" if src == "wallhaven" else "")
@@ -7774,7 +8010,7 @@ def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
             "• <code>/post reze_(chainsaw_man) s 3,q 5</code> — Multi-rating counts (3 <code>s</code> + 5 <code>q</code>)",
             "• <code>/post reze, swimsuit q 5</code> — Multi-tag AND search (use <code>,</code> or <code>+</code>)",
             "• <code>/post s 3,q 5</code> — Normal batch with per-rating counts",
-            "• <code>/post from wallhaven cyberpunk 3</code> — Post from a specific source (<code>danbooru|yandere|konachan|gelbooru|wallhaven</code>)",
+            "• <code>/post from wallhaven cyberpunk 3</code> — Post from a specific source (<code>danbooru|yandere|konachan|gelbooru|wallhaven|pixiv</code>)",
             "• <code>/wallpaper [pc|mobile] [from &lt;source&gt;]</code> — Trigger uncompressed wallpaper drop (optional source)",
             "• <code>/dryrun [same args as /post]</code> — Test picks &amp; see scores/IDs in DM without sending",
             "• <code>/official</code> — Check HoYoLAB official feed right now",

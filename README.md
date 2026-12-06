@@ -132,6 +132,15 @@ The dashboard (`/start`) has buttons for gender, pause/resume, posting, wallpape
 - `/health` (or the Health button) pings Telegram and every image source once and reports post counts and response times, with hints for missing Gelbooru credentials. It downloads only small JSON listings.
 - `/credentials` (also reachable from `/sources` and `/env`) shows which API settings are configured. The message you send with a key is deleted from the chat automatically after it is saved.
 
+### Pixiv
+
+Add `pixiv` to `SOURCES` and set `PIXIV_REFRESH_TOKEN`. Pixiv has no public API, so the bot uses the same mobile-app interface as the `pixivpy` library; this is unofficial and Pixiv can change or block it. Get a refresh token once with a helper such as `gppt` (`get-pixivpy-token`) or the PKCE login script in the `pixivpy` README, then run `/credentials set pixiv_refresh_token YOUR_TOKEN` in the admin DM (your message is deleted) or put it in `.env`. Pixiv may rotate the token; the bot saves the new one in `DATA_DIR/admin_credentials.json`.
+
+- **Searching:** character tags such as `furina_(genshin_impact)` are turned into Japanese Pixiv tags with a built-in map (most of the Genshin roster, plus common series such as 原神 and 崩壊:スターレイル). Unmapped names are searched in English with Pixiv's translated-tag matching. Add or override names with `PIXIV_TAG_MAP="furina=フリーナ;hu tao=胡桃"`.
+- **Quality filters:** `PIXIV_MIN_BOOKMARKS` (default 200) replaces the booru score for Pixiv. AI-generated works are skipped unless `PIXIV_ALLOW_AI=1`. Only single illustrations are used (first page of multi-page works); manga and ugoira are skipped. X-restricted works count as rating `e`, and the safe/mild/suggestive levels map to `g`/`s`/`q`.
+- **Limits:** Pixiv posts have no reliable booru tags, so `REQUIRE_TAGS` (such as `solo`), the series check and the character-count check are not enforced on them. Pixiv is not used for variant albums or for tag/character discovery.
+- **Bandwidth:** images are fetched from `i.pximg.net` with the Pixiv referer. The bot prefers the resized ~1200px version for photos.
+
 ### Paired variant albums
 
 `VARIANT_PER_DAY=1` posts that many albums per day, each made of an image and its Danbooru/Gelbooru/Yande.re/Konachan parent/child variants (2 to `VARIANT_MAX` images, sorted by rating then post ID). `VARIANT_HOUR` sets the first drop time, `VARIANT_SEND` is `auto` (follow `SEND_AS`), `photo` or `document`, and `VARIANT_SOURCES` optionally limits the sources (blank follows `SOURCES`; Wallhaven has no variants). Albums follow the active focus, rating and gender. Siblings must pass the same rating and tag filters, but not the minimum score. Use `/variant [character or tag]`, the Variant button, or `python danbooru_tg_bot.py --variant` for one now. Set `VARIANT_PER_DAY=0` to turn it off.
@@ -142,7 +151,7 @@ The dashboard (`/start`) has buttons for gender, pause/resume, posting, wallpape
 
 ### Image sources
 
-`SOURCES` accepts a comma-separated mix of `danbooru`, `yandere`, `konachan`, `gelbooru`, and `wallhaven`. Danbooru is the default; the bot randomly chooses among enabled sources for each search. `WALLPAPER_SOURCES` optionally selects a separate source mix for scheduled wallpaper drops; blank follows `SOURCES`.
+`SOURCES` accepts a comma-separated mix of `danbooru`, `yandere`, `konachan`, `gelbooru`, `wallhaven`, and `pixiv`. Danbooru is the default; the bot randomly chooses among enabled sources for each search. `WALLPAPER_SOURCES` optionally selects a separate source mix for scheduled wallpaper drops; blank follows `SOURCES`.
 
 Yande.re and Konachan use their Moebooru-compatible APIs. Konachan accepts `KONACHAN_LOGIN` and `KONACHAN_API_KEY` for authenticated requests, with `KONACHAN_PASSWORD_HASH` retained as a legacy fallback. Gelbooru accepts `GELBOORU_USER_ID` and `GELBOORU_API_KEY` for authenticated requests. Wallhaven uses `WALLHAVEN_API_KEY` for API access and NSFW results. Per-source URLs can be set with `DANBOORU_URL`, `YANDERE_URL`, `KONACHAN_URL`, `GELBOORU_URL`, and `WALLHAVEN_URL`.
 
