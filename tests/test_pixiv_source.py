@@ -10,7 +10,8 @@ os.environ.setdefault("TELEGRAM_CHAT_ID", "-1")
 os.environ["DATA_DIR"] = tempfile.mkdtemp()
 os.environ["PIXIV_TAG_MAP"] = "foo bar=ふー"
 
-_name = "danbooru_tg_bot" if (Path(__file__).resolve().parent.parent / "danbooru_tg_bot.py").exists() else "universal_danbooru_bot"
+_root = Path(__file__).resolve().parent.parent
+_name = next(n for n in ("danbooru_tg_bot", "universal_danbooru_bot") if (_root / (n + ".py")).exists())
 bot = __import__(_name)
 
 
