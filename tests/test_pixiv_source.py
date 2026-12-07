@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -14,6 +15,15 @@ _root = Path(__file__).resolve().parent.parent
 _name = next(n for n in ("danbooru_tg_bot", "universal_danbooru_bot") if (_root / (n + ".py")).exists())
 bot = __import__(_name)
 
+
+_REAL_WIKI_NAME = bot._pixiv_wiki_name
+
+
+def _no_wiki(cfg, tag):
+    return ""                                   # tests never call Danbooru's wiki unless they mock dan_get_json
+
+
+bot._pixiv_wiki_name = _no_wiki
 
 class PixivWordTests(unittest.TestCase):
     def setUp(self):
@@ -146,6 +156,83 @@ class ConfigViewTests(unittest.TestCase):
         for key, _ in bot._CONFIG_TABS:
             txt, _kb = bot._build_config_view(self.cfg, self.state, key)
             self.assertTrue(txt)
+
+
+class PixivNamesAndFilters(unittest.TestCase):
+    def setUp(self):
+        bot._pixiv_wiki_name = _REAL_WIKI_NAME
+        self.addCleanup(lambda: setattr(bot, "_pixiv_wiki_name", _no_wiki))
+        self.cfg = bot.Config()
+        self.cfg.data_dir = Path(tempfile.mkdtemp())
+        bot._PIXIV_AUTO.clear()
+        bot._PIXIV_AUTO_LOADED[0] = True
+        self.hist = bot.History(self.cfg.data_dir / "h.json", 1000) if hasattr(bot, "History") else None
+
+    def test_pick_jp_prefers_short_cjk_alias(self):
+        self.assertEqual(bot._pixiv_pick_jp(["Furina de Fontaine", "フリーナ・ド・フォンテーヌ", "フリーナ", "芙宁娜"]), "芙宁娜")
+        self.assertEqual(bot._pixiv_pick_jp(["only english"]), "")
+        self.assertEqual(bot._pixiv_pick_jp(None), "")
+
+    def test_wiki_lookup_is_cached_and_used_in_search_word(self):
+        calls = []
+
+        def fake(cfg, path, params):
+            calls.append((path, dict(params)))
+            return [{"title": params["search[title]"], "other_names": ["ネフェルト", "Nefert"]}]
+
+        old = bot.dan_get_json
+        bot.dan_get_json = fake
+        try:
+            self.assertEqual(bot._pixiv_word(self.cfg, "nefert_(some_game)"), "ネフェルト")
+            self.assertEqual(bot._pixiv_word(self.cfg, "nefert_(some_game)"), "ネフェルト")
+        finally:
+            bot.dan_get_json = old
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "wiki_pages.json")
+        saved = json.loads((self.cfg.data_dir / "pixiv_names.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["nefert_(some_game)"], "ネフェルト")
+
+    def test_wiki_failure_falls_back_to_english_and_retries_later(self):
+        def boom(cfg, path, params):
+            raise RuntimeError("blocked")
+
+        old = bot.dan_get_json
+        bot.dan_get_json = boom
+        try:
+            self.assertEqual(bot._pixiv_word(self.cfg, "zzz_nobody_(genshin_impact)"), "zzz nobody 原神")
+        finally:
+            bot.dan_get_json = old
+        self.assertNotIn("zzz_nobody_(genshin_impact)", bot._PIXIV_AUTO)
+
+    def test_custom_map_beats_wiki(self):
+        self.cfg.pixiv_tag_map = {"furina": "カスタム"}
+        self.assertEqual(bot._pixiv_word(self.cfg, "furina_(genshin_impact)"), "カスタム")
+
+    def _accept(self, tags, own=None, **cfgset):
+        from types import SimpleNamespace
+        cfg = bot.Config()
+        cfg.ratings, cfg.min_score, cfg.exclude, cfg.require = [], 0, {"comic", "4koma"}, set()
+        for k, v in cfgset.items():
+            setattr(cfg, k, v)
+        post = {"id": 5 * 10 ** 12 + 1, "md5": "px:1", "_source": "pixiv", "rating": "g", "score": 500, "tag_string": " ".join(tags)}
+        return bot.post_is_acceptable(cfg, SimpleNamespace(seen=lambda a, b: False), set(), post, own_tags=own)
+
+    def test_exclude_tags_match_japanese_pixiv_tags(self):
+        self.assertTrue(self._accept(["フリーナ", "原神"]))
+        self.assertFalse(self._accept(["フリーナ", "漫画"]))
+        self.assertFalse(self._accept(["フリーナ", "4コマ漫画"]))
+
+    def test_strict_char_rejects_other_roster_character(self):
+        own = {"furina_(genshin_impact)"}
+        self.assertFalse(self._accept(["フリーナ", "ヌヴィレット"], own, strict_char=True))
+        self.assertTrue(self._accept(["フリーナ", "ヌヴィレット"], own, strict_char=False))
+        self.assertTrue(self._accept(["フリーナ", "原神"], own, strict_char=True))
+
+    def test_other_roster_character_detected(self):
+        own = {"furina_(genshin_impact)"}
+        self.assertTrue(bot._pixiv_other_character(self.cfg, {"フリーナ", "ヌヴィレット"}, own))
+        self.assertFalse(bot._pixiv_other_character(self.cfg, {"フリーナ", "原神", "女の子"}, own))
+        self.assertFalse(bot._pixiv_other_character(self.cfg, {"フリーナ(原神)"}, own))
 
 
 if __name__ == "__main__":

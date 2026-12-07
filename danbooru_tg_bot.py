@@ -3282,6 +3282,67 @@ def parse_pixiv_tag_map(raw: str) -> Dict[str, str]:
     return out
 
 
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
+_PIXIV_AUTO: Dict[str, str] = {}               # booru tag -> Japanese name learned from Danbooru's tag wiki ("" = none)
+_PIXIV_AUTO_LOADED: List[bool] = [False]
+# Booru tags that Pixiv writes differently: excluded tags are matched against these too
+_PIXIV_EXCLUDE_SYNONYMS = {
+    "comic": ("漫画", "マンガ"), "4koma": ("4コマ", "4コマ漫画", "四コマ"), "3koma": ("3コマ",), "2koma": ("2コマ",),
+    "ai-generated": ("aiイラスト", "ai生成", "aigenerated", "ai-generated"), "ai-assisted": ("aiイラスト", "ai生成"),
+    "monochrome": ("モノクロ",), "greyscale": ("グレースケール",), "chibi": ("ちびキャラ", "ちび"),
+}
+
+
+def _pixiv_auto_load(cfg: Config) -> None:
+    if _PIXIV_AUTO_LOADED[0]:
+        return
+    _PIXIV_AUTO_LOADED[0] = True
+    try:
+        raw = json.loads((cfg.data_dir / "pixiv_names.json").read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            _PIXIV_AUTO.update({str(k): str(v) for k, v in raw.items()})
+    except (OSError, ValueError):
+        pass
+
+
+def _pixiv_pick_jp(other_names: object) -> str:
+    """The best Japanese alias in a Danbooru wiki's other_names: CJK only, shortest first."""
+    names = [str(n).strip() for n in other_names if str(n).strip()] if isinstance(other_names, list) else []
+    cjk = [n for n in names if _CJK_RE.search(n) and not re.search(r"[A-Za-z]", n)]
+    return sorted(cjk, key=len)[0] if cjk else ""
+
+
+def _pixiv_cached_name(cfg: Config, tag: str) -> str:
+    """A Japanese name for a booru tag without any network call: custom map, built-in map, wiki cache."""
+    _pixiv_auto_load(cfg)
+    base = tag.partition("_(")[0].replace("_", " ").strip().lower()
+    return cfg.pixiv_tag_map.get(base) or _PIXIV_NAMES.get(base) or _PIXIV_AUTO.get(tag.lower(), "")
+
+
+def _pixiv_wiki_name(cfg: Config, tag: str) -> str:
+    """Ask Danbooru's tag wiki for the character's Japanese name (other_names) once and remember it."""
+    _pixiv_auto_load(cfg)
+    key = tag.lower()
+    if key in _PIXIV_AUTO:
+        return _PIXIV_AUTO[key]
+    try:
+        rows = dan_get_json(cfg, "wiki_pages.json", {"search[title]": key, "only": "title,other_names", "limit": "1"})
+    except Exception as exc:                                       # offline/blocked: try again next time, remember nothing
+        log(f"[INFO] Pixiv name lookup for '{key}' failed: {exc}")
+        return ""
+    jp = ""
+    if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+        jp = _pixiv_pick_jp(rows[0].get("other_names"))
+    _PIXIV_AUTO[key] = jp
+    try:
+        _atomic_write_json(cfg.data_dir / "pixiv_names.json", dict(_PIXIV_AUTO))
+    except OSError:
+        pass
+    if jp:
+        log(f"[INFO] Pixiv name for {key}: {jp} (from Danbooru wiki)")
+    return jp
+
+
 def _pixiv_word(cfg: Config, query_tag: str, narrow: str = "") -> str:
     """Turn a booru-style tag into a Pixiv search word (AND-joined with spaces)."""
     parts: List[str] = []
@@ -3296,7 +3357,7 @@ def _pixiv_word(cfg: Config, query_tag: str, narrow: str = "") -> str:
         elif key in _PIXIV_GENERIC and not series:
             parts.append(_PIXIV_GENERIC[key])
         else:
-            jp = cfg.pixiv_tag_map.get(key) or _PIXIV_NAMES.get(key)
+            jp = _pixiv_cached_name(cfg, tok) or _pixiv_wiki_name(cfg, tok)
             if jp:
                 parts.append(jp)                                      # a Japanese name is specific enough
             else:
@@ -3621,6 +3682,20 @@ def series_enforced(cfg: Config) -> bool:
 _CHOPPED_TAGS = {"cropped", "duplicate", "resized", "md5_mismatch", "pixel_perfect_duplicate"}
 
 
+def _pixiv_other_character(cfg: Config, tags: Set[str], own_tags: Set[str]) -> bool:
+    """True when a Pixiv work's tags name a different known character (from the built-in/custom/learned name maps)."""
+    _pixiv_auto_load(cfg)
+    own = {n for n in (_pixiv_cached_name(cfg, t) for t in own_tags) if n}
+    known = set(_PIXIV_NAMES.values()) | set(cfg.pixiv_tag_map.values()) | {v for v in _PIXIV_AUTO.values() if v}
+    for name in known - own:
+        if any(name in own_name for own_name in own):
+            continue                                              # e.g. 神里綾華 vs 神里綾人 share a prefix: skip ambiguous
+        for tok in tags:
+            if tok == name or (len(name) >= 3 and name in tok and not any(o in tok for o in own)):
+                return True
+    return False
+
+
 def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict,
                        own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
                        state: Optional[State] = None, series_check: bool = False,
@@ -3700,8 +3775,15 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
         return no("excluded_tag")
     if tags & _CHOPPED_TAGS:
         return no("cropped_or_duplicate")
-    if str(post.get("_source") or "") in ("wallhaven", "pixiv"):
-        return True               # these sources have no reliable booru tags like 'solo'
+    if str(post.get("_source") or "") == "pixiv":
+        for ex in excl:
+            if any(syn in tag_tok for syn in _PIXIV_EXCLUDE_SYNONYMS.get(ex, ()) for tag_tok in tags):
+                return no("excluded_tag")                           # e.g. exclude 'comic' also hits Pixiv's 漫画
+        if cfg.strict_char and own_tags and _pixiv_other_character(cfg, tags, own_tags):
+            return no("strict_other_char")                          # the work is tagged with another roster character
+        return True               # Pixiv has no reliable booru tags like 'solo', so require_tags is not enforced
+    if str(post.get("_source") or "") == "wallhaven":
+        return True
     if not req <= tags:
         return no("missing_required_tag")
     return True
