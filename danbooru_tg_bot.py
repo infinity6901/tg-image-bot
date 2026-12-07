@@ -3975,6 +3975,30 @@ def item_series_hashtag(it: "Picked", cfg: Optional[Config] = None) -> str:
     return ""
 
 
+def _hashtag_key(tag: str) -> str:
+    return re.sub(_NONWORD_RE, "", tag.lower()) or tag.lower()      # #ChainsawMan == #chainsaw_man
+
+
+def item_series_hashtags(it: "Picked", cfg: Optional[Config] = None) -> List[str]:
+    """Every series hashtag this one image really belongs to (never the whole focus list).
+
+    Sources, in order: the '(series)' suffix of its tag, then its own copyright tags that are in the focus'
+    series list, and only when neither exists the old single-series fallback (first copyright / Genshin)."""
+    out: List[str] = []
+    suffix = series_hashtag(it.tag)
+    if suffix:
+        out.append(suffix)
+    copyrights = str(it.post.get("tag_string_copyright") or "").split()
+    real = [c for c in copyrights if c.lower() != "original"]
+    if cfg is not None and cfg.series_tags:
+        out += ["#" + re.sub(_NONWORD_RE, "_", c).strip("_").lower() for c in real if copyright_matches([c], cfg.series_tags)]
+    if not out:
+        single = item_series_hashtag(it, cfg)
+        if single:
+            out.append(single)
+    return list(dict.fromkeys(out))
+
+
 def _visible_len(markup: str) -> int:
     return len(html.unescape(re.sub(r"<[^>]+>", "", markup)))
 
@@ -4000,9 +4024,14 @@ def make_caption(cfg: Config, items: List[Picked], prefix: str = "", headline: s
     """HTML caption: '#Mualani #HuTao #Reze #genshin_impact #chainsaw_man' (+ '🎨 artist links').
     Series tags appear only for series present; `prefix` (e.g. '🎂') goes in front."""
     parts = ([prefix] if prefix else []) + [h for i in items for h in _char_hashtags(i.char_tag)]
-    parts += [item_series_hashtag(i, cfg) for i in items]
-    if cfg.default_hashtags:
-        parts += cfg.default_hashtags.split()
+    per_item = [item_series_hashtags(i, cfg) for i in items]
+    parts += [t for tags in per_item for t in tags]
+    # DEFAULT_HASHTAGS is auto-filled with every series of the focus. Tags that are just those series belong only on
+    # posts that really are from them (added above); other default hashtags (e.g. #Official) go on every post.
+    focus_keys = {_hashtag_key(_tag_to_hashtag(sr)) for sr in cfg.series_tags}
+    parts += [t for t in cfg.default_hashtags.split() if _hashtag_key(t) not in focus_keys]
+    if len(cfg.series_tags) == 1 and any(not tags for tags in per_item):
+        parts.append(_tag_to_hashtag(cfg.series_tags[0]))              # one-series focus: unambiguous, tag it
     parts += cfg.hashtags.split()
     seen: Set[str] = set()
     out = []
