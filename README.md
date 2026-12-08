@@ -149,6 +149,16 @@ Add `pixiv` to `SOURCES` and set `PIXIV_REFRESH_TOKEN`. Pixiv has no public API,
 - **Live settings:** change them from the admin DM without a restart: `/set pixiv_min_bookmarks 50`, `/set pixiv_allow_ai on`, `/set pixiv_albums off`, `/set pixiv_album_max 6`, `/set pixiv_tag_map furina=フリーナ; hu tao=胡桃` (`/set pixiv_tag_map none` clears it). They are listed under `/config` > Focus.
 - **Bandwidth:** images are fetched from `i.pximg.net` with the Pixiv referer. The bot prefers the resized ~1200px version for photos.
 
+### Smart layer: quality, learning and timing
+
+Three switches (all in `/config` → Filters, or `/set smart_quality|smart_learning|smart_timing on|off`; `/smart` shows what the bot has learned):
+
+- **`smart_quality`** (default on): rejects posts tagged `watermark`, `web_address`, `jpeg_artifacts` or `lowres`, and lowers the pick weight of comics, sketches, monochrome and text-heavy images, controversial posts (many downvotes) and boosts well-favourited, `absurdres` and official art. It works from tags and Danbooru's score data only; the bot does not decode images.
+- **`smart_learning`** (default on): every post is stored with its artist, characters, series, tags and hour. When the bot is an **admin of the channel** and `ADMIN_USER_ID` is set, Telegram sends it reaction counts (`message_reaction_count`; bots cannot read view counts). Once 12 posts older than 2 hours have reactions, artists, characters, series and tags whose posts beat the channel average are picked more often (and the weaker ones less, between ×0.5 and ×2, shrunk toward average for small samples). Focus-mix series and characters are weighted the same way. Data is kept in `data/smart.json` (last 400 posts, included in the backup); `/smart reset` forgets it.
+- **`smart_timing`** (default off): when learning is active and the current hour has performed clearly worse than your average (×0.6 or less), a scheduled interval batch is skipped, never more than two in a row. Fixed `schedule_slots` are never skipped; `/smart` lists your best and weakest hours so you can place slots yourself.
+
+Reactions only reflect what your audience actually clicks, so small channels learn slowly. Nothing changes until there is enough data.
+
 ### Paired variant albums
 
 `VARIANT_PER_DAY=1` posts that many albums per day, each made of an image and its Danbooru/Gelbooru/Yande.re/Konachan parent/child variants (2 to `VARIANT_MAX` images, sorted by rating then post ID). `VARIANT_HOUR` sets the first drop time, `VARIANT_SEND` is `auto` (follow `SEND_AS`), `photo` or `document`, and `VARIANT_SOURCES` optionally limits the sources (blank follows `SOURCES`; Wallhaven has no variants). Albums follow the active focus, rating and gender. Siblings must pass the same rating and tag filters, but not the minimum score. Siblings tagged `duplicate`, `resized`, `cropped` and the like, siblings with a different canvas shape (crops), and siblings with the same rating and nearly identical tags are skipped, so albums never pair look-alike or chopped copies. Byte-identical files are dropped too. Posts tagged `cropped`, `duplicate` or `resized` are also never picked for regular posts. Use `/variant [character or tag]`, the Variant button, or `python danbooru_tg_bot.py --variant` for one now. Set `VARIANT_PER_DAY=0` to turn it off.

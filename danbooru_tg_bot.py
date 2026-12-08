@@ -159,7 +159,7 @@ import zlib
 import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Deque, Dict, Iterable, Iterator, List, Optional, Set, Tuple
+from typing import Any, Deque, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 # --------------------------------------------------------------------------------------
 # Character data (resolved to Danbooru tags, then validated against the live API)
@@ -254,7 +254,7 @@ FALLBACK_TAGS: List[str] = [
 POST_FIELDS = (
     "id,md5,file_ext,file_size,file_url,large_file_url,image_width,image_height,"
     "rating,score,tag_string,tag_string_character,tag_string_copyright,tag_string_artist,is_deleted,is_banned,"
-    "parent_id,has_children"
+    "parent_id,has_children,fav_count,up_score,down_score"
 )
 GENSHIN_LOWER = {n.lower() for n in GENSHIN_NAMES}
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
@@ -932,6 +932,9 @@ class Config:
         self.pixiv_allow_ai = (e("PIXIV_ALLOW_AI") or "0").strip().lower() in ("1", "true", "yes", "on")
         self.source_fallback = (e("SOURCE_FALLBACK") or "1").strip().lower() not in ("0", "false", "no", "off")
         self.pixiv_albums = (e("PIXIV_ALBUMS") or "1").strip().lower() not in ("0", "false", "no", "off")
+        self.smart_learning = (e("SMART_LEARNING") or "1").strip().lower() not in ("0", "false", "no", "off")
+        self.smart_quality = (e("SMART_QUALITY") or "1").strip().lower() not in ("0", "false", "no", "off")
+        self.smart_timing = (e("SMART_TIMING") or "0").strip().lower() in ("1", "true", "yes", "on")
         self.pixiv_album_max = env_int("PIXIV_ALBUM_MAX", 4, 2, 10)
         self.pixiv_tag_map = parse_pixiv_tag_map(e("PIXIV_TAG_MAP") or "")
         self.sources = parse_sources_list(e("SOURCES") or "danbooru") or ["danbooru"]
@@ -1015,6 +1018,9 @@ class Config:
             "pixiv_min_bookmarks": self.pixiv_min_bookmarks,
             "pixiv_allow_ai": self.pixiv_allow_ai,
             "pixiv_albums": self.pixiv_albums,
+            "smart_learning": self.smart_learning,
+            "smart_quality": self.smart_quality,
+            "smart_timing": self.smart_timing,
             "pixiv_album_max": self.pixiv_album_max,
             "pixiv_tag_map": copy.deepcopy(self.pixiv_tag_map),
             "hoyolab_uid": self.hoyolab_uid,
@@ -1254,6 +1260,11 @@ def tg_call(cfg: Config, method: str, fields: Dict[str, str],
             time.sleep(3 * (attempt + 1))
             continue
         if resp.get("ok"):
+            if method in ("sendPhoto", "sendDocument", "sendMediaGroup", "sendVideo"):
+                try:
+                    _smart_after_send(cfg, fields, resp.get("result"))
+                except Exception as exc:                                 # learning must never break posting
+                    log(f"[WARN] smart tracking skipped: {exc}")
             return resp.get("result")
         code = int(resp.get("error_code") or 0)
         desc = str(resp.get("description") or "unknown error")
@@ -1352,6 +1363,295 @@ class History:
 
     def _save(self) -> None:
         _atomic_write_json(self.path, {"ids": list(self._id_order), "md5": list(self._md5_order)})
+
+
+# --------------------------------------------------------------------------------------
+# Smart layer: quality scoring, learning from channel reactions, best-hour timing
+# --------------------------------------------------------------------------------------
+# Telegram bots cannot read view counts, but a bot that is an admin of the channel receives
+# `message_reaction_count` updates. Each post is stored with its features (artist, characters, series, tags, hour);
+# reactions are turned into points, and features whose posts beat the channel average get a higher pick weight.
+
+_REACTION_POINTS = {
+    "❤": 2.0, "🔥": 2.0, "😍": 2.0, "🤩": 2.0, "💯": 2.0, "🥰": 1.5, "😘": 1.5, "💋": 1.5, "❤‍🔥": 2.5,
+    "👍": 1.0, "😁": 1.0, "🎉": 1.0, "👏": 1.0, "😎": 1.0, "🤯": 1.0,
+    "👎": -2.0, "💩": -2.0, "🤮": -2.0, "🤡": -1.0, "🥱": -0.5,
+}
+_SMART_MIN_POSTS = 12          # posts with reaction data needed before anything is learned
+_SMART_SETTLE_SECS = 2 * 3600  # a post's reactions are only counted once it is this old
+_SMART_SHRINK = 4.0            # pulls small samples toward "average"
+_SMART_REJECT_TAGS = {"watermark", "web_address", "jpeg_artifacts", "lowres"}
+_SMART_SOFT_BAD_TAGS = {"comic", "4koma", "sketch", "monochrome", "greyscale", "speech_bubble", "text_focus",
+                        "translation_request", "partially_colored"}
+
+
+def reaction_points(reactions: Any) -> float:
+    pts = 0.0
+    for r in reactions if isinstance(reactions, list) else []:
+        if not isinstance(r, dict):
+            continue
+        n = int(r.get("total_count") or r.get("count") or 0)
+        t = r.get("type") or {}
+        emoji = str(t.get("emoji") or "").replace("️", "") if t.get("type") == "emoji" else ""
+        pts += n * _REACTION_POINTS.get(emoji, 1.0)         # unknown / custom emoji: still engagement
+    return pts
+
+
+def smart_quality_multiplier(post: dict) -> float:
+    """Pick-weight multiplier from metadata alone (no image decoding needed)."""
+    tags = set(str(post.get("tag_string") or "").lower().split())
+    m = 1.0
+    if tags & _SMART_SOFT_BAD_TAGS:
+        m *= 0.35                                            # comics, sketches, text-heavy: rarely wallpaper-grade
+    if "absurdres" in tags:
+        m *= 1.2
+    if "official_art" in tags:
+        m *= 1.15
+    favs = int(post.get("fav_count") or 0)
+    if favs > 0:
+        m *= 1.0 + min(0.6, favs / 150.0)
+    up, down = int(post.get("up_score") or 0), int(post.get("down_score") or 0)
+    if down <= -3 and -down > up * 0.35:
+        m *= 0.5                                             # controversial: many downvotes next to the upvotes
+    return m
+
+
+def smart_features(items: List[Any]) -> dict:
+    artists: List[str] = []
+    chars: List[str] = []
+    series: List[str] = []
+    tags: List[str] = []
+    for it in items:
+        p = it.post
+        a = [x.lower() for x in str(p.get("tag_string_artist") or "").split()]
+        c = [x.lower() for x in str(p.get("tag_string_character") or "").split()]
+        sr = [x.lower() for x in str(p.get("tag_string_copyright") or "").split() if x.lower() != "original"]
+        known = set(a) | set(c) | set(sr)
+        artists += a[:3]
+        chars += c[:4]
+        series += sr[:3]
+        tags += [t for t in str(p.get("tag_string") or "").lower().split() if t not in known][:40]
+    uniq = lambda xs, n: list(dict.fromkeys(xs))[:n]           # noqa: E731
+    return {
+        "artists": uniq(artists, 6), "chars": uniq(chars, 8), "series": uniq(series, 6), "tags": uniq(tags, 40),
+        "hour": time.localtime().tm_hour,
+        "source": str(items[0].post.get("_source") or "danbooru") if items else "",
+    }
+
+
+class SmartStore:
+    """data/smart.json: the last posts with their features and reaction points, plus the model learned from them."""
+    MAX_POSTS = 400
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.RLock()
+        self.posts: List[dict] = []
+        self._model: Optional[dict] = None
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.posts = [p for p in data.get("posts", []) if isinstance(p, dict)][-self.MAX_POSTS:]
+            except Exception as exc:
+                log(f"[WARN] smart.json unreadable ({exc}); starting with no learned data")
+
+    def _save(self) -> None:
+        try:
+            _atomic_write_json(self.path, {"version": 1, "posts": self.posts})
+        except Exception as exc:
+            log(f"[WARN] could not save smart.json: {exc}")
+
+    def record(self, mids: List[int], feats: dict) -> None:
+        if not mids:
+            return
+        with self._lock:
+            self.posts.append({"mids": [int(m) for m in mids], "ts": time.time(), "m": {}, **feats})
+            del self.posts[:-self.MAX_POSTS]
+            self._model = None
+            self._save()
+
+    def update_reactions(self, mid: int, pts: float) -> bool:
+        with self._lock:
+            for p in reversed(self.posts):
+                if mid in p["mids"]:
+                    p["m"][str(mid)] = pts
+                    self._model = None
+                    self._save()
+                    return True
+        return False
+
+    def reset(self) -> None:
+        with self._lock:
+            self.posts = []
+            self._model = None
+            self._save()
+
+    @staticmethod
+    def _post_points(p: dict) -> float:
+        return max([float(v) for v in (p.get("m") or {}).values()] or [0.0])
+
+    def model(self) -> dict:
+        """{'active': bool, 'base': float, 'n': int, 'stats': {(kind, value): [sum_ratio, n]}, 'hours': {...}}."""
+        with self._lock:
+            if self._model is not None:
+                return self._model
+            now = time.time()
+            with_data = sum(1 for p in self.posts if p.get("m"))
+            elig = [p for p in self.posts if now - float(p.get("ts") or 0) >= _SMART_SETTLE_SECS]
+            pts = [self._post_points(p) for p in elig]
+            base = (sum(pts) / len(pts)) if pts else 0.0
+            active = with_data >= 5 and len(elig) >= _SMART_MIN_POSTS and base > 0
+            stats: Dict[Tuple[str, str], List[float]] = {}
+            if active:
+                for p, v in zip(elig, pts):
+                    ratio = max(0.0, min(4.0, (v + 0.5) / (base + 0.5)))
+                    keys = ([("artist", a) for a in p.get("artists", [])] + [("char", c) for c in p.get("chars", [])]
+                            + [("series", x) for x in p.get("series", [])] + [("tag", t) for t in p.get("tags", [])]
+                            + [("hour", str(p.get("hour")))])
+                    for k in keys:
+                        st = stats.setdefault(k, [0.0, 0])
+                        st[0] += ratio
+                        st[1] += 1
+            self._model = {"active": active, "base": base, "n": len(elig), "with_data": with_data, "stats": stats}
+            return self._model
+
+    def mult(self, kind: str, value: str) -> float:
+        m = self.model()
+        st = m["stats"].get((kind, str(value).lower()))
+        if not m["active"] or not st:
+            return 1.0
+        need = {"tag": 4, "hour": 3}.get(kind, 2)
+        if st[1] < need:
+            return 1.0
+        k = 2.0 if kind == "hour" else _SMART_SHRINK
+        return max(0.5, min(2.0, (st[0] + k) / (st[1] + k)))
+
+    def boost_for_post(self, post: dict) -> float:
+        m = self.model()
+        if not m["active"]:
+            return 1.0
+        def avg(kind: str, values: List[str]) -> float:
+            xs = [self.mult(kind, v) for v in values]
+            return sum(xs) / len(xs) if xs else 1.0
+        artists = [x.lower() for x in str(post.get("tag_string_artist") or "").split()]
+        chars = [x.lower() for x in str(post.get("tag_string_character") or "").split()]
+        series = [x.lower() for x in str(post.get("tag_string_copyright") or "").split() if x.lower() != "original"]
+        b = avg("artist", artists) * avg("char", chars) * (avg("series", series) ** 0.5)
+        # tags that nearly every post has say nothing; skip them
+        common = 0.6 * max(1, m["n"])
+        tag_ms = [self.mult("tag", t) for t in str(post.get("tag_string") or "").lower().split()
+                  if (m["stats"].get(("tag", t)) or [0, 0])[1] <= common]
+        tag_ms = [x for x in tag_ms if x != 1.0]
+        if tag_ms:
+            b *= math.exp(sum(math.log(x) for x in tag_ms) / len(tag_ms))
+        return max(0.4, min(2.5, b))
+
+    def item_boost(self, kind: str, value: str) -> float:
+        """Weight multiplier for a focus-mix entry (series or character)."""
+        if kind == "series":
+            return self.mult("series", _norm_tag(value))
+        if kind in ("character", "char"):
+            return self.mult("char", _norm_tag(value))
+        return 1.0
+
+    def hour_mult(self, hour: int) -> float:
+        return self.mult("hour", str(hour))
+
+    def hours_ranked(self) -> List[Tuple[int, float, int]]:
+        m = self.model()
+        out = []
+        for h in range(24):
+            st = m["stats"].get(("hour", str(h)))
+            if st and st[1] >= 3:
+                out.append((h, self.mult("hour", str(h)), int(st[1])))
+        return sorted(out, key=lambda x: -x[1])
+
+    def summary_lines(self) -> List[str]:
+        m = self.model()
+        lines = [f"Tracking <b>{len(self.posts)}</b> recent posts · <b>{m['with_data']}</b> have reaction data · "
+                 f"<b>{m['n']}</b> are old enough to learn from"]
+        if not m["active"]:
+            if m["with_data"] < 5:
+                lines.append("⏳ <i>No reaction data yet. The bot must be an <b>admin of the channel</b> and ADMIN_USER_ID must be set "
+                             "(reactions arrive as message_reaction_count updates).</i>")
+            else:
+                lines.append(f"⏳ <i>Learning starts at {_SMART_MIN_POSTS} settled posts with reactions.</i>")
+            return lines
+        lines.append(f"Average: <b>{m['base']:.1f}</b> reaction points per post")
+        def top(kind: str, label: str) -> None:
+            rows = [(v, self.mult(kind, v), st[1]) for (k, v), st in m["stats"].items() if k == kind and st[1] >= 3]
+            rows = [r for r in rows if r[1] != 1.0]
+            rows.sort(key=lambda r: -r[1])
+            if rows:
+                best = ", ".join(f"{html.escape(pretty_name(v))} ×{mu:.2f}" for v, mu, _n in rows[:4] if mu > 1.0)
+                worst = ", ".join(f"{html.escape(pretty_name(v))} ×{mu:.2f}" for v, mu, _n in rows[::-1][:3] if mu < 1.0)
+                if best:
+                    lines.append(f"👍 {label}: {best}")
+                if worst:
+                    lines.append(f"👎 {label}: {worst}")
+        top("artist", "Artists"); top("char", "Characters"); top("series", "Series"); top("tag", "Tags")
+        hrs = self.hours_ranked()
+        if hrs:
+            lines.append("🕒 Best hours: " + ", ".join(f"{h:02d}:00 ×{mu:.2f}" for h, mu, _n in hrs[:3]))
+            if len(hrs) > 3:
+                lines.append("🕒 Weakest hours: " + ", ".join(f"{h:02d}:00 ×{mu:.2f}" for h, mu, _n in hrs[::-1][:3]))
+        return lines
+
+
+SMART: Optional[SmartStore] = None
+_SMART_CTX = threading.local()
+
+
+def _smart_after_send(cfg: "Config", fields: Dict[str, str], result: Any) -> None:
+    """Called after every successful media send: remember which post the new message(s) belong to."""
+    ctx = getattr(_SMART_CTX, "items", None)
+    _SMART_CTX.items = None
+    if not ctx or SMART is None or not cfg.smart_learning or time.time() - ctx[0] > 300:
+        return
+    if str(fields.get("chat_id")) != str(cfg.chat_id):
+        return
+    msgs = result if isinstance(result, list) else [result]
+    mids = [int(m["message_id"]) for m in msgs if isinstance(m, dict) and m.get("message_id")]
+    if mids:
+        SMART.record(mids, smart_features(ctx[1]))
+
+
+def _smart_on_reaction_count(cfg: "Config", rc: dict) -> None:
+    chat = rc.get("chat") or {}
+    target = str(cfg.chat_id).lower()
+    if str(chat.get("id")) != str(cfg.chat_id) and ("@" + str(chat.get("username") or "")).lower() != target:
+        return
+    if SMART is not None:
+        SMART.update_reactions(int(rc.get("message_id") or 0), reaction_points(rc.get("reactions")))
+
+
+def smart_post_multiplier(cfg: "Config", post: dict) -> float:
+    m = 1.0
+    if cfg.smart_quality:
+        m *= smart_quality_multiplier(post)
+    if cfg.smart_learning and SMART is not None:
+        m *= SMART.boost_for_post(post)
+    return m
+
+
+def smart_item_boost(cfg: "Config", item: dict) -> float:
+    if cfg.smart_learning and SMART is not None:
+        return SMART.item_boost(str(item.get("kind") or ""), str(item.get("value") or "").split()[0] if item.get("value") else "")
+    return 1.0
+
+
+def _smart_skip_now(cfg: "Config", state: "State") -> bool:
+    """smart_timing: skip an interval batch in an hour that has performed clearly worse (never 3 in a row)."""
+    if not (cfg.smart_timing and cfg.smart_learning and SMART is not None):
+        return False
+    skips = int(state.get("smart_skips", 0) or 0)
+    mult = SMART.hour_mult(time.localtime().tm_hour)
+    if mult < 0.6 and skips < 2:
+        state.set("smart_skips", skips + 1)
+        log(f"[INFO] smart timing: this hour performs poorly (×{mult:.2f}); skipping this batch")
+        return True
+    state.set("smart_skips", 0)
+    return False
 
 
 class State:
@@ -2898,7 +3198,7 @@ def score_post_quality(
     if preferred_artists and (artists & preferred_artists):
         artist_mult *= 1.5
     power = max(0.0, cfg.score_power)
-    return max(0.01, (base ** power) * res_bonus * artist_mult)
+    return max(0.01, (base ** power) * res_bonus * artist_mult * smart_post_multiplier(cfg, post))
 
 
 # --------------------------------------------------------------------------------------
@@ -3775,6 +4075,8 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
         return no("excluded_tag")
     if tags & _CHOPPED_TAGS:
         return no("cropped_or_duplicate")
+    if cfg.smart_quality and tags & _SMART_REJECT_TAGS:
+        return no("low_quality_tag")                                  # watermark / web address / jpeg artifacts / lowres
     if str(post.get("_source") or "") == "pixiv":
         for ex in excl:
             if any(syn in tag_tok for syn in _PIXIV_EXCLUDE_SYNONYMS.get(ex, ()) for tag_tok in tags):
@@ -4023,6 +4325,7 @@ def artist_credit(cfg: Config, items: List["Picked"]) -> str:
 def make_caption(cfg: Config, items: List[Picked], prefix: str = "", headline: str = "") -> str:
     """HTML caption: '#Mualani #HuTao #Reze #genshin_impact #chainsaw_man' (+ '🎨 artist links').
     Series tags appear only for series present; `prefix` (e.g. '🎂') goes in front."""
+    _SMART_CTX.items = (time.time(), list(items))              # the send that follows is remembered for learning
     parts = ([prefix] if prefix else []) + [h for i in items for h in _char_hashtags(i.char_tag)]
     per_item = [item_series_hashtags(i, cfg) for i in items]
     parts += [t for tags in per_item for t in tags]
@@ -4106,7 +4409,7 @@ def order_posts(
 ) -> List[dict]:
     """Random order biased towards quality score + artist diversity (SCORE_WEIGHT=0 -> uniform)."""
     posts = list(posts)
-    if cfg.score_power <= 0 and not recent_artists and not preferred_artists:
+    if cfg.score_power <= 0 and not recent_artists and not preferred_artists and not (cfg.smart_quality or cfg.smart_learning):
         random.shuffle(posts)
         return posts
 
@@ -4269,7 +4572,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 eff_mode = "tags" if cfg.bot_preset in ("tags", "all") else "characters"
         if eff_mode == "mixed" and cfg.focus_items and not prof.get("search_tags"):
             items_mix = list(cfg.focus_items)
-            weights_mix = [max(0.01, float(it.get("weight", 1.0))) for it in items_mix]
+            weights_mix = [max(0.01, float(it.get("weight", 1.0))) * smart_item_boost(cfg, it) for it in items_mix]
             mix_desc = ", ".join(f"{it['kind']}:{it['value']}({it['weight']:g})" for it in items_mix)
             gender = _pick_tag_batch_gender(cfg, pfilters, state)
             g_narrow = "1girl" if gender == "female" else ("1boy" if gender == "male" else "")
@@ -4811,7 +5114,7 @@ def run_variant(
                     eff_mode = "tags" if cfg.bot_preset in ("tags", "all") else "characters"
             if eff_mode == "mixed" and cfg.focus_items and not prof.get("search_tags"):
                 items_mix = list(cfg.focus_items)
-                weights_mix = [max(0.01, float(it.get("weight", 1.0))) for it in items_mix]
+                weights_mix = [max(0.01, float(it.get("weight", 1.0))) * smart_item_boost(cfg, it) for it in items_mix]
                 gender = _pick_tag_batch_gender(cfg, pfilters, state)
                 g_narrow = "1girl" if gender == "female" else ("1boy" if gender == "male" else "")
                 log(f"[VARIANT] searching weighted focus mix ({gender}) | profile={prof_name}")
@@ -6002,7 +6305,7 @@ def restart_self() -> None:
 # Backup & Restore (Private GitHub Gist auto-sync + Telegram .zip /backup & /restore)
 # --------------------------------------------------------------------------------------
 
-BACKUP_DATA_FILES = (_HISTORY_FILE, "state.json", "characters.json")
+BACKUP_DATA_FILES = (_HISTORY_FILE, "state.json", "characters.json", "smart.json")
 MAX_GIST_RESPONSE_BYTES = 25 * 1024 * 1024
 
 
@@ -6223,6 +6526,7 @@ ADMIN_MENU_COMMANDS = [
     {"command": "resetconfig", "description": "Clear live overrides back to .env"},
     {"command": "fav", "description": "Favorites: /fav [add|del] <name> [w]"},
     {"command": "schedule", "description": "View daily schedule, quiet hours & limits"},
+    {"command": "smart", "description": "What the bot learned from reactions; quality & timing"},
     {"command": "queue", "description": "View pending & failed content queue"},
     {"command": "retry", "description": "Retry all failed queue items"},
     {"command": "clearqueue", "description": "Clear pending content queue (with confirm)"},
@@ -6334,6 +6638,9 @@ _OVERRIDE_ALIASES: Dict[str, str] = {
     "pixiv_min_bookmarks": "pixiv_min_bookmarks", "pixiv_bookmarks": "pixiv_min_bookmarks",
     "pixiv_allow_ai": "pixiv_allow_ai", "pixiv_ai": "pixiv_allow_ai",
     "pixiv_albums": "pixiv_albums", "pixiv_album_max": "pixiv_album_max",
+    "smart_learning": "smart_learning", "learning": "smart_learning",
+    "smart_quality": "smart_quality", "quality": "smart_quality",
+    "smart_timing": "smart_timing", "timing": "smart_timing",
     "pixiv_tag_map": "pixiv_tag_map",
     "source_fallback": "source_fallback", "fallback": "source_fallback",
     # Birthdays & HoYoLAB
@@ -6365,6 +6672,9 @@ _WAKE_TRIGGER_KEYS = {
 }
 
 _BOOL_OVERRIDE_MAP: Dict[str, str] = {
+    "smart_learning": "smart_learning",
+    "smart_quality": "smart_quality",
+    "smart_timing": "smart_timing",
     "pixiv_allow_ai": "pixiv_allow_ai",
     "pixiv_albums": "pixiv_albums",
     "source_fallback": "source_fallback",
@@ -6426,7 +6736,7 @@ _SET_CATEGORY_KEYS: Dict[str, List[str]] = {
     "schedule": ["interval", "count", "schedule_slots", "quiet_hours", "daily_limit", "missed_slot_policy", "send_as", "approval_mode", "chat_id", "max_mb", "max_history"],
     "focus": ["bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "mascots", "character_tags", "strict_char"],
     "sources": ["sources", "source_fallback", "wp_sources", "variant_sources", "pixiv_min_bookmarks", "pixiv_allow_ai", "pixiv_albums", "pixiv_album_max", "pixiv_tag_map"],
-    "filters": ["rating", "min_score", "min_posts", "require_tags", "exclude_tags", "min_aspect", "max_aspect", "score_weight", "artist_credit"],
+    "filters": ["rating", "min_score", "min_posts", "require_tags", "exclude_tags", "min_aspect", "max_aspect", "score_weight", "artist_credit", "smart_quality", "smart_learning", "smart_timing"],
     "gender": ["gender", "female_chance", "male_chance", "max_streak", "gender_overrides", "favorites", "fav_chance", "fav_min", "fav_max"],
     "wallpaper": ["wp_per_day", "wp_hour", "wp_type", "wp_count", "wp_send", "wp_max_mb", "wp_min_px"],
     "variants": ["variant_per_day", "variant_hour", "variant_max", "variant_send", "variant_sources"],
@@ -7160,6 +7470,11 @@ def _config_keyboard(cfg: Optional[Config] = None, state: Optional[State] = None
                 {"text": f"⭐ Score +5 ({sc_up})", "callback_data": f"cset:filters:min_score:{sc_up}"},
                 _toggle_btn(f"🎨 Credit: {'ON' if cfg.artist_credit else 'OFF'}", f"cset:filters:artist_credit:{next_ac}", cfg.artist_credit),
             ])
+            rows.append([
+                _toggle_btn(f"🧪 Quality: {'ON' if cfg.smart_quality else 'OFF'}", f"cset:filters:smart_quality:{'off' if cfg.smart_quality else 'on'}", cfg.smart_quality),
+                _toggle_btn(f"📈 Learning: {'ON' if cfg.smart_learning else 'OFF'}", f"cset:filters:smart_learning:{'off' if cfg.smart_learning else 'on'}", cfg.smart_learning),
+                _toggle_btn(f"🕒 Timing: {'ON' if cfg.smart_timing else 'OFF'}", f"cset:filters:smart_timing:{'off' if cfg.smart_timing else 'on'}", cfg.smart_timing),
+            ])
         elif active == "gender":
             def _gbtn(gval: str, lbl: str) -> dict:
                 if cfg.gender == gval:
@@ -7326,6 +7641,7 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
             f"• <code>min_aspect</code> / <code>max_aspect</code>: <b>{cfg.min_aspect:g}–{cfg.max_aspect:g}</b>{_m('min_aspect')}{_m('max_aspect')} — <i>width/height (0.05..20)</i>",
             f"• <code>score_weight</code> (<code>SCORE_WEIGHT</code>): <b>{cfg.score_power:g}</b>{_m('score_weight')} — <i>0=uniform, 1=linear, 2=strong</i>",
             f"• <code>artist_credit</code> (<code>ARTIST_CREDIT</code>): <b>{_b(cfg.artist_credit)}</b>{_m('artist_credit')} — <i>post links in caption</i>",
+            f"• <code>smart_quality</code>: <b>{_b(cfg.smart_quality)}</b>{_m('smart_quality')} · <code>smart_learning</code>: <b>{_b(cfg.smart_learning)}</b>{_m('smart_learning')} · <code>smart_timing</code>: <b>{_b(cfg.smart_timing)}</b>{_m('smart_timing')} — <i>see /smart</i>",
             "",
             "<b>Commands:</b> <code>/filter require+ highres</code> · <code>/filter exclude+ comic</code> · <code>/set min_aspect 0.5</code>",
         ]
@@ -8394,6 +8710,7 @@ def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
             "• <code>/pause</code> / <code>/resume</code> — Pause or resume scheduled posting",
             "• <code>/schedule</code> — View daily slots, quiet hours, and daily limit counter",
             "• <code>/skip</code> — Skip the next scheduled slot or interval batch",
+            "• <code>/smart</code> — Quality filter, learning from channel reactions, best posting hours",
             "• <code>/queue</code> — Inspect pending, partially delivered, and failed queue items",
             "• <code>/retry</code> / <code>/retry uncertain</code> — Re-queue failed (or ambiguous) items",
             "• <code>/clearqueue</code> — Clear pending queue items (with confirmation)",
@@ -8533,7 +8850,7 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                 {
                     "offset": str(offset),
                     "timeout": "25",
-                    "allowed_updates": '["message","callback_query","inline_query"]',
+                    "allowed_updates": '["message","callback_query","inline_query","message_reaction_count"]',
                 },
             )
             if not isinstance(updates, list):
@@ -8541,6 +8858,12 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
             for upd in updates:
                 offset = max(offset, int(upd.get("update_id") or 0) + 1)
 
+                if isinstance(upd.get("message_reaction_count"), dict):
+                    try:
+                        _smart_on_reaction_count(cfg, upd["message_reaction_count"])
+                    except Exception as exc:
+                        log(f"[WARN] reaction update skipped: {exc}")
+                    continue
                 inline_query = upd.get("inline_query")
                 if sauce_bot is not None and isinstance(inline_query, dict):
                     sauce_bot._submit(sauce_bot.handle_inline_query, inline_query)
@@ -9333,6 +9656,20 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                         cfg, chat_id,
                         f"📅 <b>Schedule</b>\n\n{body}\n\nToday: <b>{lim_txt}</b> · Quiet hours: <b>{qh_txt}</b>"
                     )
+                elif cmd == "/smart":
+                    sub = (args[0].lower() if args else "")
+                    if sub == "reset":
+                        if SMART is not None:
+                            SMART.reset()
+                        _send_admin_msg(cfg, chat_id, "🧹 Learned data cleared. Learning starts over from new posts.")
+                    else:
+                        lines = ["🧠 <b>Smart layer</b>",
+                                 f"Quality filter: <b>{'ON' if cfg.smart_quality else 'OFF'}</b> · Learning: <b>{'ON' if cfg.smart_learning else 'OFF'}</b> · "
+                                 f"Timing: <b>{'ON' if cfg.smart_timing else 'OFF'}</b>", ""]
+                        lines += SMART.summary_lines() if SMART is not None else ["Not available."]
+                        lines += ["", "<i>Toggle with</i> <code>/set smart_quality off</code>, <code>smart_learning</code>, <code>smart_timing</code>."
+                                  " <code>/smart reset</code> forgets what was learned."]
+                        _send_admin_msg(cfg, chat_id, "\n".join(lines))
                 elif cmd == "/skip":
                     if cfg.schedule_slots:
                         today = local_today()
@@ -10439,6 +10776,8 @@ def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
             elif state is not None and state.get("skip_next_interval"):
                 state.set("skip_next_interval", False)
                 log("[INFO] skipped scheduled interval batch (/skip)")
+            elif state is not None and _smart_skip_now(cfg, state):
+                pass
             else:
                 SESSION_STATS["busy"] = "posting batch..."
                 want_cnt = min(cfg.count, rem_today) if rem_today is not None else cfg.count
@@ -10580,6 +10919,8 @@ def main() -> int:
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     maybe_auto_restore_gist(cfg)
     hist = History(cfg.data_dir / _HISTORY_FILE, max_entries=cfg.max_history)
+    global SMART
+    SMART = SmartStore(cfg.data_dir / "smart.json")
     state = State(cfg.data_dir / "state.json")
     migrate_state(state)
     JobManager(state).recover_stale_jobs()
