@@ -147,6 +147,83 @@ class Quality(unittest.TestCase):
         self.assertTrue(bot.post_is_acceptable(cfg, hist, set(), {**base, "id": 7, "md5": "c" * 32, "tag_string": "1girl solo watermark"}))
 
 
+class Feedback(unittest.TestCase):
+    def post(self, artist, char="c1"):
+        return {"id": 1, "tag_string_artist": artist, "tag_string_character": char, "tag_string_copyright": "s1",
+                "tag_string": f"{artist} {char} s1 smile"}
+
+    def test_approvals_teach_without_any_reactions(self):
+        st = bot.SmartStore(Path(tempfile.mkdtemp()) / "smart.json")
+        for _ in range(6):
+            st.record_feedback(self.post("liked"), True)
+            st.record_feedback(self.post("disliked"), False)
+        m = st.model()
+        self.assertTrue(m["fb_active"] and not m["r_active"] and m["active"])
+        self.assertGreater(st.mult("artist", "liked"), 1.3)
+        self.assertLess(st.mult("artist", "disliked"), 0.7)
+        self.assertEqual(st.hour_mult(12), 1.0)                      # approvals say nothing about audience timing
+        self.assertGreater(st.boost_for_post(self.post("liked")), st.boost_for_post(self.post("disliked")) * 2)
+        again = bot.SmartStore(st.path)
+        self.assertEqual(len(again.fb), 12)
+        text = " ".join(st.summary_lines())
+        self.assertIn("Approvals: <b>12</b>", text)
+        st.reset()
+        self.assertEqual(bot.SmartStore(st.path).fb, [])
+
+    def test_too_few_choices_do_nothing(self):
+        st = bot.SmartStore(Path(tempfile.mkdtemp()) / "smart.json")
+        for _ in range(5):
+            st.record_feedback(self.post("liked"), True)
+        self.assertFalse(st.model()["active"])
+        self.assertEqual(st.mult("artist", "liked"), 1.0)
+
+
+class Joins(unittest.TestCase):
+    def setUp(self):
+        self.cfg = bot.Config()
+        self.cfg.chat_id = "-1001"
+        for k in ("approved", "declined", "seen", "errors", "last"):
+            bot.JOIN_STATS[k] = 0
+        self.calls = []
+        self.p = mock.patch.object(bot, "tg_call", lambda c, m, f=None, files=None: self.calls.append((m, f)))
+        self.t = mock.patch.object(bot.time, "sleep", lambda *_: None)
+        self.p.start(); self.t.start()
+
+    def tearDown(self):
+        self.p.stop(); self.t.stop()
+
+    def req(self, **kw):
+        return {"chat": {"id": -1001}, "from": {"id": 55, "is_bot": False, **kw}}
+
+    def test_off_leaves_pending(self):
+        self.cfg.auto_approve_joins = False
+        bot._handle_join_request(self.cfg, self.req())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(bot.JOIN_STATS["seen"], 1)
+
+    def test_on_approves_humans_declines_bots_ignores_other_chats(self):
+        self.cfg.auto_approve_joins = True
+        bot._handle_join_request(self.cfg, self.req())
+        bot._handle_join_request(self.cfg, self.req(is_bot=True))
+        bot._handle_join_request(self.cfg, {"chat": {"id": -999}, "from": {"id": 1}})
+        self.assertEqual([c[0] for c in self.calls], ["approveChatJoinRequest", "declineChatJoinRequest"])
+        self.assertEqual(self.calls[0][1], {"chat_id": "-1001", "user_id": "55"})
+        self.assertEqual((bot.JOIN_STATS["approved"], bot.JOIN_STATS["declined"]), (1, 1))
+
+    def test_telegram_error_is_counted_not_raised(self):
+        self.cfg.auto_approve_joins = True
+        def boom(*a, **k):
+            raise bot.TelegramError(400, "USER_ALREADY_PARTICIPANT")
+        with mock.patch.object(bot, "tg_call", boom):
+            bot._handle_join_request(self.cfg, self.req())
+        self.assertEqual(bot.JOIN_STATS["errors"], 1)
+
+    def test_set_joins(self):
+        state = bot.State(Path(tempfile.mkdtemp()) / "state.json")
+        ok, _ = bot._set_override(self.cfg, state, "joins", "on")
+        self.assertTrue(ok and self.cfg.auto_approve_joins)
+
+
 class SetCommand(unittest.TestCase):
     def test_set_and_config_view(self):
         cfg = bot.Config()

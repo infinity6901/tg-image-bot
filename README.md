@@ -157,7 +157,15 @@ Three switches (all in `/config` → Filters, or `/set smart_quality|smart_learn
 - **`smart_learning`** (default on): every post is stored with its artist, characters, series, tags and hour. When the bot is an **admin of the channel** and `ADMIN_USER_ID` is set, Telegram sends it reaction counts (`message_reaction_count`; bots cannot read view counts). Once 12 posts older than 2 hours have reactions, artists, characters, series and tags whose posts beat the channel average are picked more often (and the weaker ones less, between ×0.5 and ×2, shrunk toward average for small samples). Focus-mix series and characters are weighted the same way. Data is kept in `data/smart.json` (last 400 posts, included in the backup); `/smart reset` forgets it.
 - **`smart_timing`** (default off): when learning is active and the current hour has performed clearly worse than your average (×0.6 or less), a scheduled interval batch is skipped, never more than two in a row. Fixed `schedule_slots` are never skipped; `/smart` lists your best and weakest hours so you can place slots yourself.
 
+- **Approve/reject learning** (part of `smart_learning`, needs `APPROVAL_MODE`): every Approve counts as a strong positive and every Reject as a strong negative for that post's artist, characters, series and tags. It activates after 8 choices and works on channels too small for reactions to teach anything. The last 600 choices are kept in `data/smart.json`.
+
 Reactions only reflect what your audience actually clicks, so small channels learn slowly. Nothing changes until there is enough data.
+
+### Join requests
+
+For channels with "Approve new members" on. Add the bot as a channel admin with the **Invite users** right, then `/joins on` (or `AUTO_APPROVE_JOINS=1`). New join requests are approved automatically and bot accounts are declined. `/joins` shows counters since start.
+
+The Bot API only delivers *new* requests; it cannot list or count the pending backlog. To clear an existing backlog, use the forwarder's user session (`/fwd joins` in the queue poster, see tg-channel-forwarder).
 
 ### Paired variant albums
 

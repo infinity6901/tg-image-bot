@@ -935,6 +935,7 @@ class Config:
         self.smart_learning = (e("SMART_LEARNING") or "1").strip().lower() not in ("0", "false", "no", "off")
         self.smart_quality = (e("SMART_QUALITY") or "1").strip().lower() not in ("0", "false", "no", "off")
         self.smart_timing = (e("SMART_TIMING") or "0").strip().lower() in ("1", "true", "yes", "on")
+        self.auto_approve_joins = (e("AUTO_APPROVE_JOINS") or "0").strip().lower() in ("1", "true", "yes", "on")
         self.pixiv_album_max = env_int("PIXIV_ALBUM_MAX", 4, 2, 10)
         self.pixiv_tag_map = parse_pixiv_tag_map(e("PIXIV_TAG_MAP") or "")
         self.sources = parse_sources_list(e("SOURCES") or "danbooru") or ["danbooru"]
@@ -1021,6 +1022,7 @@ class Config:
             "smart_learning": self.smart_learning,
             "smart_quality": self.smart_quality,
             "smart_timing": self.smart_timing,
+            "auto_approve_joins": self.auto_approve_joins,
             "pixiv_album_max": self.pixiv_album_max,
             "pixiv_tag_map": copy.deepcopy(self.pixiv_tag_map),
             "hoyolab_uid": self.hoyolab_uid,
@@ -1379,6 +1381,7 @@ _REACTION_POINTS = {
 }
 _SMART_MIN_POSTS = 12          # posts with reaction data needed before anything is learned
 _SMART_SETTLE_SECS = 2 * 3600  # a post's reactions are only counted once it is this old
+_SMART_MIN_FEEDBACK = 8        # approve/reject choices needed before they teach anything
 _SMART_SHRINK = 4.0            # pulls small samples toward "average"
 _SMART_REJECT_TAGS = {"watermark", "web_address", "jpeg_artifacts", "lowres"}
 _SMART_SOFT_BAD_TAGS = {"comic", "4koma", "sketch", "monochrome", "greyscale", "speech_bubble", "text_focus",
@@ -1417,12 +1420,15 @@ def smart_quality_multiplier(post: dict) -> float:
 
 
 def smart_features(items: List[Any]) -> dict:
+    return smart_post_features([it.post for it in items])
+
+
+def smart_post_features(posts: List[dict]) -> dict:
     artists: List[str] = []
     chars: List[str] = []
     series: List[str] = []
     tags: List[str] = []
-    for it in items:
-        p = it.post
+    for p in posts:
         a = [x.lower() for x in str(p.get("tag_string_artist") or "").split()]
         c = [x.lower() for x in str(p.get("tag_string_character") or "").split()]
         sr = [x.lower() for x in str(p.get("tag_string_copyright") or "").split() if x.lower() != "original"]
@@ -1435,29 +1441,32 @@ def smart_features(items: List[Any]) -> dict:
     return {
         "artists": uniq(artists, 6), "chars": uniq(chars, 8), "series": uniq(series, 6), "tags": uniq(tags, 40),
         "hour": time.localtime().tm_hour,
-        "source": str(items[0].post.get("_source") or "danbooru") if items else "",
+        "source": str(posts[0].get("_source") or "danbooru") if posts else "",
     }
 
 
 class SmartStore:
     """data/smart.json: the last posts with their features and reaction points, plus the model learned from them."""
     MAX_POSTS = 400
+    MAX_FB = 600
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.RLock()
         self.posts: List[dict] = []
+        self.fb: List[dict] = []                              # admin approve/reject choices (approval mode)
         self._model: Optional[dict] = None
         if path.is_file():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 self.posts = [p for p in data.get("posts", []) if isinstance(p, dict)][-self.MAX_POSTS:]
+                self.fb = [p for p in data.get("fb", []) if isinstance(p, dict)][-self.MAX_FB:]
             except Exception as exc:
                 log(f"[WARN] smart.json unreadable ({exc}); starting with no learned data")
 
     def _save(self) -> None:
         try:
-            _atomic_write_json(self.path, {"version": 1, "posts": self.posts})
+            _atomic_write_json(self.path, {"version": 2, "posts": self.posts, "fb": self.fb})
         except Exception as exc:
             log(f"[WARN] could not save smart.json: {exc}")
 
@@ -1467,6 +1476,16 @@ class SmartStore:
         with self._lock:
             self.posts.append({"mids": [int(m) for m in mids], "ts": time.time(), "m": {}, **feats})
             del self.posts[:-self.MAX_POSTS]
+            self._model = None
+            self._save()
+
+    def record_feedback(self, post: dict, approved: bool) -> None:
+        """Your approve / reject choice in approval mode: a direct signal, counted at once."""
+        with self._lock:
+            f = smart_post_features([post])
+            self.fb.append({"ts": time.time(), "ok": bool(approved), "artists": f["artists"], "chars": f["chars"],
+                            "series": f["series"], "tags": f["tags"]})
+            del self.fb[:-self.MAX_FB]
             self._model = None
             self._save()
 
@@ -1483,6 +1502,7 @@ class SmartStore:
     def reset(self) -> None:
         with self._lock:
             self.posts = []
+            self.fb = []
             self._model = None
             self._save()
 
@@ -1491,7 +1511,7 @@ class SmartStore:
         return max([float(v) for v in (p.get("m") or {}).values()] or [0.0])
 
     def model(self) -> dict:
-        """{'active': bool, 'base': float, 'n': int, 'stats': {(kind, value): [sum_ratio, n]}, 'hours': {...}}."""
+        """{'active', 'r_active', 'fb_active', 'base', 'n', 'stats': {(kind, value): [sum_ratio, n]}}."""
         with self._lock:
             if self._model is not None:
                 return self._model
@@ -1500,19 +1520,28 @@ class SmartStore:
             elig = [p for p in self.posts if now - float(p.get("ts") or 0) >= _SMART_SETTLE_SECS]
             pts = [self._post_points(p) for p in elig]
             base = (sum(pts) / len(pts)) if pts else 0.0
-            active = with_data >= 5 and len(elig) >= _SMART_MIN_POSTS and base > 0
+            r_active = with_data >= 5 and len(elig) >= _SMART_MIN_POSTS and base > 0
+            fb_active = len(self.fb) >= _SMART_MIN_FEEDBACK
             stats: Dict[Tuple[str, str], List[float]] = {}
-            if active:
+
+            def add(keys: List[Tuple[str, str]], ratio: float) -> None:
+                for k in keys:
+                    st = stats.setdefault(k, [0.0, 0])
+                    st[0] += ratio
+                    st[1] += 1
+            if r_active:
                 for p, v in zip(elig, pts):
                     ratio = max(0.0, min(4.0, (v + 0.5) / (base + 0.5)))
-                    keys = ([("artist", a) for a in p.get("artists", [])] + [("char", c) for c in p.get("chars", [])]
-                            + [("series", x) for x in p.get("series", [])] + [("tag", t) for t in p.get("tags", [])]
-                            + [("hour", str(p.get("hour")))])
-                    for k in keys:
-                        st = stats.setdefault(k, [0.0, 0])
-                        st[0] += ratio
-                        st[1] += 1
-            self._model = {"active": active, "base": base, "n": len(elig), "with_data": with_data, "stats": stats}
+                    add([("artist", a) for a in p.get("artists", [])] + [("char", c) for c in p.get("chars", [])]
+                        + [("series", x) for x in p.get("series", [])] + [("tag", t) for t in p.get("tags", [])]
+                        + [("hour", str(p.get("hour")))], ratio)
+            if fb_active:
+                for f in self.fb:                              # approvals count 1.8x average, rejections 0.25x (no hour: not audience timing)
+                    add([("artist", a) for a in f.get("artists", [])] + [("char", c) for c in f.get("chars", [])]
+                        + [("series", x) for x in f.get("series", [])] + [("tag", t) for t in f.get("tags", [])],
+                        1.8 if f.get("ok") else 0.25)
+            self._model = {"active": r_active or fb_active, "r_active": r_active, "fb_active": fb_active, "base": base,
+                           "n": len(elig), "with_data": with_data, "fb_n": len(self.fb), "stats": stats}
             return self._model
 
     def mult(self, kind: str, value: str) -> float:
@@ -1568,16 +1597,22 @@ class SmartStore:
 
     def summary_lines(self) -> List[str]:
         m = self.model()
-        lines = [f"Tracking <b>{len(self.posts)}</b> recent posts · <b>{m['with_data']}</b> have reaction data · "
-                 f"<b>{m['n']}</b> are old enough to learn from"]
-        if not m["active"]:
+        lines = [f"Reactions: <b>{len(self.posts)}</b> recent posts tracked · <b>{m['with_data']}</b> have reaction data · "
+                 f"<b>{m['n']}</b> old enough to learn from",
+                 f"Approvals: <b>{m['fb_n']}</b> approve/reject choices recorded"]
+        if not m["r_active"]:
             if m["with_data"] < 5:
-                lines.append("⏳ <i>No reaction data yet. The bot must be an <b>admin of the channel</b> and ADMIN_USER_ID must be set "
+                lines.append("⏳ <i>No reaction data yet: the bot must be an <b>admin of the channel</b> and ADMIN_USER_ID must be set "
                              "(reactions arrive as message_reaction_count updates).</i>")
             else:
-                lines.append(f"⏳ <i>Learning starts at {_SMART_MIN_POSTS} settled posts with reactions.</i>")
+                lines.append(f"⏳ <i>Reaction learning starts at {_SMART_MIN_POSTS} settled posts with reactions.</i>")
+        else:
+            lines.append(f"Average: <b>{m['base']:.1f}</b> reaction points per post")
+        if not m["fb_active"]:
+            lines.append(f"⏳ <i>Approval learning starts after {_SMART_MIN_FEEDBACK} choices (turn on approval_mode and approve/reject previews).</i>")
+        if not m["active"]:
             return lines
-        lines.append(f"Average: <b>{m['base']:.1f}</b> reaction points per post")
+
         def top(kind: str, label: str) -> None:
             rows = [(v, self.mult(kind, v), st[1]) for (k, v), st in m["stats"].items() if k == kind and st[1] >= 3]
             rows = [r for r in rows if r[1] != 1.0]
@@ -1623,6 +1658,38 @@ def _smart_on_reaction_count(cfg: "Config", rc: dict) -> None:
         return
     if SMART is not None:
         SMART.update_reactions(int(rc.get("message_id") or 0), reaction_points(rc.get("reactions")))
+
+
+# --------------------------------------------------------------------------------------
+# Join requests (channels that approve new members)
+# --------------------------------------------------------------------------------------
+# The Bot API only delivers NEW requests, and only to a bot that is an admin with the "invite users" right.
+# It cannot list requests that were already waiting; the channel forwarder's user session can (/fwd joins).
+
+JOIN_STATS: Dict[str, float] = {"approved": 0, "declined": 0, "seen": 0, "errors": 0, "last": 0.0}
+
+
+def _handle_join_request(cfg: "Config", jr: dict) -> None:
+    chat = jr.get("chat") or {}
+    target = str(cfg.chat_id).lower()
+    if str(chat.get("id")) != str(cfg.chat_id) and ("@" + str(chat.get("username") or "")).lower() != target:
+        return
+    JOIN_STATS["seen"] += 1
+    if not cfg.auto_approve_joins:
+        return                                               # leave it pending for you to decide
+    user = jr.get("from") or {}
+    uid = user.get("id")
+    if not uid:
+        return
+    method = "declineChatJoinRequest" if user.get("is_bot") else "approveChatJoinRequest"
+    try:
+        tg_call(cfg, method, {"chat_id": str(chat.get("id") or cfg.chat_id), "user_id": str(uid)})
+        JOIN_STATS["declined" if user.get("is_bot") else "approved"] += 1
+        JOIN_STATS["last"] = time.time()
+        time.sleep(0.5)                                      # stay far below Telegram's flood limits
+    except TelegramError as exc:
+        JOIN_STATS["errors"] += 1
+        log(f"[WARN] join request from {uid}: {exc.desc}")
 
 
 def smart_post_multiplier(cfg: "Config", post: dict) -> float:
@@ -6527,6 +6594,7 @@ ADMIN_MENU_COMMANDS = [
     {"command": "fav", "description": "Favorites: /fav [add|del] <name> [w]"},
     {"command": "schedule", "description": "View daily schedule, quiet hours & limits"},
     {"command": "smart", "description": "What the bot learned from reactions; quality & timing"},
+    {"command": "joins", "description": "Auto-approve channel join requests: /joins on|off"},
     {"command": "queue", "description": "View pending & failed content queue"},
     {"command": "retry", "description": "Retry all failed queue items"},
     {"command": "clearqueue", "description": "Clear pending content queue (with confirm)"},
@@ -6641,6 +6709,7 @@ _OVERRIDE_ALIASES: Dict[str, str] = {
     "smart_learning": "smart_learning", "learning": "smart_learning",
     "smart_quality": "smart_quality", "quality": "smart_quality",
     "smart_timing": "smart_timing", "timing": "smart_timing",
+    "auto_approve_joins": "auto_approve_joins", "joins": "auto_approve_joins", "auto_joins": "auto_approve_joins",
     "pixiv_tag_map": "pixiv_tag_map",
     "source_fallback": "source_fallback", "fallback": "source_fallback",
     # Birthdays & HoYoLAB
@@ -6675,6 +6744,7 @@ _BOOL_OVERRIDE_MAP: Dict[str, str] = {
     "smart_learning": "smart_learning",
     "smart_quality": "smart_quality",
     "smart_timing": "smart_timing",
+    "auto_approve_joins": "auto_approve_joins",
     "pixiv_allow_ai": "pixiv_allow_ai",
     "pixiv_albums": "pixiv_albums",
     "source_fallback": "source_fallback",
@@ -8711,6 +8781,7 @@ def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
             "• <code>/schedule</code> — View daily slots, quiet hours, and daily limit counter",
             "• <code>/skip</code> — Skip the next scheduled slot or interval batch",
             "• <code>/smart</code> — Quality filter, learning from channel reactions, best posting hours",
+            "• <code>/joins</code> — Auto-approve new channel join requests (<code>/joins on|off</code>)",
             "• <code>/queue</code> — Inspect pending, partially delivered, and failed queue items",
             "• <code>/retry</code> / <code>/retry uncertain</code> — Re-queue failed (or ambiguous) items",
             "• <code>/clearqueue</code> — Clear pending queue items (with confirmation)",
@@ -8850,7 +8921,7 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                 {
                     "offset": str(offset),
                     "timeout": "25",
-                    "allowed_updates": '["message","callback_query","inline_query","message_reaction_count"]',
+                    "allowed_updates": '["message","callback_query","inline_query","message_reaction_count","chat_join_request"]',
                 },
             )
             if not isinstance(updates, list):
@@ -8858,6 +8929,12 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
             for upd in updates:
                 offset = max(offset, int(upd.get("update_id") or 0) + 1)
 
+                if isinstance(upd.get("chat_join_request"), dict):
+                    try:
+                        _handle_join_request(cfg, upd["chat_join_request"])
+                    except Exception as exc:
+                        log(f"[WARN] join request skipped: {exc}")
+                    continue
                 if isinstance(upd.get("message_reaction_count"), dict):
                     try:
                         _smart_on_reaction_count(cfg, upd["message_reaction_count"])
@@ -9065,6 +9142,8 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                             toast = "Already handled or expired"
                         elif ans == "no":
                             p_obj = ap_rec.get("post") or {}
+                            if SMART is not None and cfg.smart_learning:
+                                SMART.record_feedback(p_obj, False)
                             hist.add(int(p_obj.get("id") or 0), str(p_obj.get("md5") or ""))
                             _sync_slot_approval_state(state, str(ap_rec.get("slot_time") or ""))
                             toast = "❌ Rejected"
@@ -9074,6 +9153,8 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                                 except Exception:
                                     pass
                         else:
+                            if SMART is not None and cfg.smart_learning:
+                                SMART.record_feedback(ap_rec.get("post") or {}, True)
                             _sync_slot_approval_state(state, str(ap_rec.get("slot_time") or ""))
                             toast = "✅ Queued to publish"
                             WAKE.set()
@@ -9656,6 +9737,24 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                         cfg, chat_id,
                         f"📅 <b>Schedule</b>\n\n{body}\n\nToday: <b>{lim_txt}</b> · Quiet hours: <b>{qh_txt}</b>"
                     )
+                elif cmd == "/joins":
+                    sub = (args[0].lower() if args else "")
+                    if sub in ("on", "off"):
+                        ok, msg_ = _set_override(cfg, state, "auto_approve_joins", sub)
+                        _send_admin_msg(cfg, chat_id, f"✅ Auto-approve new join requests: <b>{sub.upper()}</b>" if ok else f"⚠️ {html.escape(str(msg_))}")
+                    else:
+                        last = JOIN_STATS["last"]
+                        _send_admin_msg(cfg, chat_id, "\n".join([
+                            "🚪 <b>Join requests</b>",
+                            f"Auto-approve new requests: <b>{'ON' if cfg.auto_approve_joins else 'OFF'}</b> (<code>/joins on|off</code>)",
+                            f"This session: seen <b>{int(JOIN_STATS['seen'])}</b> · approved <b>{int(JOIN_STATS['approved'])}</b> · "
+                            f"bots declined <b>{int(JOIN_STATS['declined'])}</b> · errors {int(JOIN_STATS['errors'])}"
+                            + (f" · last {time.strftime('%H:%M:%S', time.localtime(last))}" if last else ""),
+                            "",
+                            "<i>The bot must be an admin of the channel with the “invite users” right. Telegram only tells bots about "
+                            "<b>new</b> requests; to approve the ones already waiting, use the forwarder's user session: "
+                            "<code>/fwd joins</code> (tg-channel-forwarder).</i>",
+                        ]))
                 elif cmd == "/smart":
                     sub = (args[0].lower() if args else "")
                     if sub == "reset":
