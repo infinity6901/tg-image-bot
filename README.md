@@ -149,6 +149,16 @@ Add `pixiv` to `SOURCES` and set `PIXIV_REFRESH_TOKEN`. Pixiv has no public API,
 - **Live settings:** change them from the admin DM without a restart: `/set pixiv_min_bookmarks 50`, `/set pixiv_allow_ai on`, `/set pixiv_albums off`, `/set pixiv_album_max 6`, `/set pixiv_tag_map furina=フリーナ; hu tao=胡桃` (`/set pixiv_tag_map none` clears it). They are listed under `/config` > Focus.
 - **Bandwidth:** images are fetched from `i.pximg.net` with the Pixiv referer. The bot prefers the resized ~1200px version for photos.
 
+### Tag groups in the focus mix
+
+`/focus add` mixes series, characters and tag groups by weight. A `tags` entry with several tags is one group, and a post must have **all** of them:
+
+```text
+/focus add tags #tan #swimsuit 2, tags #beach #bikini, series dandadan 1
+```
+
+Commas separate groups, a trailing number is the weight, `#` is optional, and `-tag` excludes a tag. Run as many groups side by side as you like; each batch picks one by weight. Danbooru searches only two tags at once, so for groups of three or more the first two are searched and the rest are checked locally (put the rarest tags first). `/focus del #tan #swimsuit` and `/focus weight #tan #swimsuit 5` work on the whole group, and `/focus` lists it. Adding a group that has no posts on Danbooru shows a warning.
+
 ### Smart layer: quality, learning and timing
 
 Three switches (all in `/config` → Filters, or `/set smart_quality|smart_learning|smart_timing on|off`; `/smart` shows what the bot has learned):

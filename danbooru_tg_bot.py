@@ -2710,6 +2710,47 @@ def _norm_tag(t: str) -> str:
     return t.strip().lower().replace(" ", "_")
 
 
+_QUERY_META_RE = re.compile(
+    r"^[-~]?(rating|order|score|id|user|date|age|filetype|ratio|width|height|md5|pool|fav|status|limit|source|parent|child):", re.I)
+
+
+def normalize_tag_group(raw: str) -> str:
+    """'#tan #Swimsuit' / 'tan+#swimsuit' -> 'tan swimsuit': one group whose tags must ALL be on a post.
+    ('+' only separates before a '#', because 6+girls is a real tag.)"""
+    toks: List[str] = []
+    for t in re.split(r"\s+|\+(?=#)", raw or ""):
+        t = t.strip().lstrip("#")
+        if t:
+            toks.append(_norm_tag(t))
+    return " ".join(toks)
+
+
+def tag_group_key(raw: str) -> Tuple[str, ...]:
+    return tuple(sorted(normalize_tag_group(raw).split()))
+
+
+def split_group_query(query: str) -> Tuple[str, List[str]]:
+    """Danbooru (free accounts) accepts two tags per search. For a bigger group search the first two and
+    return the rest to be checked locally, so put the rarest tags first."""
+    toks = (query or "").split()
+    if "," in (query or "") or len(toks) <= 2:
+        return query, []
+    return " ".join(toks[:2]), toks[2:]
+
+
+def filter_extra_tags(posts: List[dict], extra: List[str]) -> List[dict]:
+    need = {t.lower() for t in extra if not t.startswith(("-", "~")) and not _QUERY_META_RE.match(t)}
+    ban = {t[1:].lower() for t in extra if t.startswith("-") and not _QUERY_META_RE.match(t)}
+    if not need and not ban:
+        return posts
+    out = []
+    for p in posts:
+        have = set(str(p.get("tag_string") or "").lower().split())
+        if need <= have and not (ban & have):
+            out.append(p)
+    return out
+
+
 def default_tag(name: str, series_tags: Optional[List[str]] = None) -> str:
     low = name.strip().lower()
     if "(" in low or "_" in low:                 # already a Danbooru tag
@@ -4586,7 +4627,7 @@ def _pick_from_active_sources(
     """Try each active source until one yields a downloadable post that passes local filters."""
     order = _order_for_tag(query_tag, _source_chain(cfg, sources))
     for index, source in enumerate(order):
-        source_query = query_tag
+        source_query, extra_tags = split_group_query(query_tag) if _norm_source(source) == "danbooru" else (query_tag, [])
         try:
             posts = fetch_source_posts(cfg, source, source_query, narrow, pfilters=pfilters, batch_gender=batch_gender)
         except Exception as exc:
@@ -4594,6 +4635,8 @@ def _pick_from_active_sources(
             if index + 1 < len(order):
                 time.sleep(0.5)
             continue
+        if extra_tags:
+            posts = filter_extra_tags(posts, extra_tags)
         item = _pick_from(
             cfg, hist, claimed, posts, tmp_root, label, tag, own_tags,
             pfilters=pfilters, recent_artists=recent_artists, state=state,
@@ -4693,13 +4736,16 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 opp_keys = ("male_batch_has_female", "male_batch_not_male") if gender == "male" \
                     else ("female_batch_has_male", "female_batch_not_female")
                 for source_index, source in enumerate(source_order):
+                    src_query, extra_tags = split_group_query(qtag) if _norm_source(source) == "danbooru" else (qtag, [])
                     try:
-                        posts = fetch_source_posts(cfg, source, qtag, narrow=g_narrow, pfilters=pfilters, batch_gender=gender)
+                        posts = fetch_source_posts(cfg, source, src_query, narrow=g_narrow, pfilters=pfilters, batch_gender=gender)
                     except Exception as exc:
                         log(f"[WARN] source {source} failed for '{qtag}': {exc}")
                         if source_index + 1 < len(source_order):
                             time.sleep(0.5)
                         continue
+                    if extra_tags:
+                        posts = filter_extra_tags(posts, extra_tags)
                     before = len(picked)
                     while len(picked) < cfg.count:
                         item = _pick_from(
@@ -8027,7 +8073,8 @@ def _search_source_tags(cfg: Config, source: str, query: str, category: str = ""
 
 
 def _parse_focus_add_entries(rest: str) -> Tuple[List[dict], Optional[str]]:
-    """Parse '/focus add series honkai:_star_rail 2, series chainsaw_man 3' -> [{'kind','value','weight'}]."""
+    """Parse '/focus add series honkai:_star_rail 2, series chainsaw_man 3' -> [{'kind','value','weight'}].
+    A `tags` entry with several tags (`tags #tan #swimsuit 2`) is one group: posts must have all of them."""
     out: List[dict] = []
     last_kind = "series"
     kind_map = {
@@ -8080,7 +8127,7 @@ def _parse_focus_add_entries(rest: str) -> Tuple[List[dict], Optional[str]]:
             except ValueError:
                 pass
 
-        val = _norm_tag(val_raw) if kind in ("series", "char") else val_raw.strip()
+        val = _norm_tag(val_raw) if kind in ("series", "char") else normalize_tag_group(val_raw)
         if not val:
             return [], f"Missing tag name in <code>{html.escape(entry)}</code>"
         out.append({"kind": kind, "value": val, "weight": weight})
@@ -8201,6 +8248,7 @@ def _build_focus_view(cfg: Config, state: State) -> str:
         "<b>Switch / Mix live:</b>",
         "• <code>/focus add series honkai:_star_rail 2, series chainsaw_man 3</code>",
         "• <code>/focus add tags scenery 1, char furina_(genshin_impact) 2</code>",
+        "• <code>/focus add tags #tan #swimsuit 2, tags #beach #bikini</code> — several tags in one entry = ALL must be on the post; commas make separate groups",
         "• <code>/focus del chainsaw_man</code> · <code>/focus weight chainsaw_man 5</code>",
         "• <code>/focus series honkai:_star_rail</code> · <code>/focus tags scenery</code>",
         "• <code>/focus genshin</code> · <code>/focus all</code> · <code>/focus reset</code>",
@@ -8749,6 +8797,7 @@ def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
             "• <code>/focus series honkai:_star_rail</code> — Switch to a series (auto-discovers chars)",
             "• <code>/focus tags scenery, night_sky</code> — Switch to pure tag search mode",
             "• <code>/focus add series honkai:_star_rail 2, series chainsaw_man 3</code> — Mix multiple series/tags/chars by weight",
+            "• <code>/focus add tags #tan #swimsuit 2, tags #beach #bikini</code> — tag groups: every tag in a group must be on the post (rarest first; extra tags beyond two are checked locally); <code>-tag</code> excludes",
             "• <code>/focus del &lt;tag&gt;</code> / <code>/focus weight &lt;tag&gt; &lt;w&gt;</code> — Remove or re-weight an entry in the mix",
             "• <code>/focus genshin</code> / <code>/focus all</code> — Switch to Genshin roster or all Danbooru",
             "• <code>/focus hashtags #HSR #Anime</code> (or <code>none</code>) — Override default caption hashtags",
@@ -9432,7 +9481,7 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                             if not rest:
                                 _send_admin_msg(cfg, chat_id, "Usage: <code>/focus tags scenery, night_sky</code>")
                             else:
-                                qtags = [t.strip() for t in re.split(r"[,;]+", rest) if t.strip()]
+                                qtags = [g for g in (normalize_tag_group(t) for t in re.split(r"[,;]+", rest)) if g]
                                 cur_f = dict(state.get("focus") or {})
                                 cur_f["bot_preset"] = "tags"
                                 _clear_focus_ov()
@@ -9478,7 +9527,9 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                                         for qt in cfg.search_tags:
                                             cur_items.append({"kind": "tags", "value": qt, "weight": 1.0})
                                     for ne in entries:
-                                        matched = next((x for x in cur_items if x["kind"] == ne["kind"] and x["value"] == ne["value"]), None)
+                                        matched = next((x for x in cur_items if x["kind"] == ne["kind"] and (
+                                            x["value"] == ne["value"]
+                                            or (ne["kind"] == "tags" and tag_group_key(x["value"]) == tag_group_key(ne["value"])))), None)
                                         if matched:
                                             matched["weight"] = ne["weight"]
                                         else:
@@ -9495,13 +9546,25 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                                         "default_hashtags": auto_ht,
                                     })
                                     apply_state_overrides(cfg, state)
-                                    _send_admin_msg(cfg, chat_id, "✅ Updated weighted focus mix!\n\n" + _build_focus_view(cfg, state))
+                                    warn: List[str] = []
+                                    for ne in entries:
+                                        if ne["kind"] == "tags":
+                                            try:
+                                                if _count_posts(cfg, " ".join(ne["value"].split()[:2])) <= 0:
+                                                    warn.append(ne["value"])
+                                            except Exception:
+                                                pass
+                                    wtxt = ("\n⚠️ No Danbooru posts for: <code>" + html.escape("; ".join(warn))
+                                            + "</code>. Check the spelling with <code>/tag &lt;name&gt;</code>.") if warn else ""
+                                    _send_admin_msg(cfg, chat_id, "✅ Updated weighted focus mix!" + wtxt + "\n\n" + _build_focus_view(cfg, state))
                         elif sub in ("del", "remove", "rm"):
                             if not rest:
                                 _send_admin_msg(cfg, chat_id, "Usage: <code>/focus del honkai:_star_rail</code>")
                             else:
                                 target = _norm_tag(rest)
-                                cur_items = [x for x in cfg.focus_items if _norm_tag(x["value"]) != target and x["value"].lower() != rest.strip().lower()]
+                                gk = tag_group_key(rest)
+                                cur_items = [x for x in cfg.focus_items if _norm_tag(x["value"]) != target and x["value"].lower() != rest.strip().lower()
+                                             and not (x["kind"] == "tags" and tag_group_key(x["value"]) == gk)]
                                 if len(cur_items) == len(cfg.focus_items):
                                     _send_admin_msg(cfg, chat_id, f"❌ <code>{html.escape(rest)}</code> is not in the current focus mix.")
                                 else:
@@ -9536,7 +9599,8 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                                     t_raw = " ".join(w_parts[:-1]).strip()
                                     t_norm = _norm_tag(t_raw)
                                     cur_items = [dict(x) for x in cfg.focus_items]
-                                    hit = next((x for x in cur_items if _norm_tag(x["value"]) == t_norm or x["value"].lower() == t_raw.lower()), None)
+                                    hit = next((x for x in cur_items if _norm_tag(x["value"]) == t_norm or x["value"].lower() == t_raw.lower()
+                                               or (x["kind"] == "tags" and tag_group_key(x["value"]) == tag_group_key(t_raw))), None)
                                     if not hit:
                                         _send_admin_msg(cfg, chat_id, f"❌ <code>{html.escape(t_raw)}</code> is not in the current focus mix.")
                                     else:
