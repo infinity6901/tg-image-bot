@@ -4104,6 +4104,23 @@ def _pixiv_other_character(cfg: Config, tags: Set[str], own_tags: Set[str]) -> b
     return False
 
 
+def _squash_tag(tag: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(tag).lower())
+
+
+def excluded_loose(excl: Set[str], tags: Set[str]) -> bool:
+    """Forgiving ban match: ignores case, underscores and punctuation, and a character's '_(series)' suffix, so
+    excluding 'FelixArgyle' (as in the hashtag), 'felix_argyle' or 'rem' hits 'felix_argyle' / 'rem_(re:zero)'."""
+    keys = {_squash_tag(e) for e in excl}
+    keys.discard("")
+    if not keys:
+        return False
+    for t in tags:
+        if _squash_tag(t) in keys or _squash_tag(re.sub(r"_\(.*\)$", "", t)) in keys:
+            return True
+    return False
+
+
 def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict,
                        own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
                        state: Optional[State] = None, series_check: bool = False,
@@ -4179,7 +4196,7 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
                 return no("strict_other_char")                              # mascot search: at most one real character (it gets the credit)
         elif extra:
             return no("strict_other_char")                                  # another character is tagged in this post
-    if excl & tags:
+    if excl and (excl & tags or excluded_loose(excl, tags)):
         return no("excluded_tag")
     if tags & _CHOPPED_TAGS:
         return no("cropped_or_duplicate")

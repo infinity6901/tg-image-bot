@@ -72,3 +72,13 @@ class Exclude(unittest.TestCase):
         self.assertFalse(bot.post_is_acceptable(cfg, hist, set(), post, required_series=["genshin_impact"], rej=rej))
         cfg.exclude = set()
         self.assertTrue(bot.post_is_acceptable(cfg, hist, set(), dict(post, id=2, md5="b"), required_series=["genshin_impact"]))
+
+
+    def test_loose_exclude_matching(self):
+        tags = {"1girl", "felix_argyle", "rem_(re:zero)", "re:zero_kara_hajimeru_isekai_seikatsu"}
+        self.assertTrue(bot.excluded_loose({"felixargyle"}, tags))          # the hashtag spelling
+        self.assertTrue(bot.excluded_loose({"felix_argyle"}, tags))
+        self.assertTrue(bot.excluded_loose({"rem"}, tags))                  # no '_(series)' needed
+        self.assertTrue(bot.excluded_loose({"rem_(re:zero)"}, tags))
+        self.assertFalse(bot.excluded_loose({"ram"}, tags))
+        self.assertFalse(bot.excluded_loose(set(), tags))
