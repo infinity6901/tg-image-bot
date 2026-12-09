@@ -57,3 +57,18 @@ class Groups(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Exclude(unittest.TestCase):
+    def test_excluded_character_is_rejected_inside_a_focused_series(self):
+        cfg = bot.Config()
+        cfg.ratings, cfg.min_score, cfg.require = set(), -999, set()
+        cfg.exclude = {"furina_(genshin_impact)"}
+        hist = bot.History(Path(tempfile.mkdtemp()) / "h.json")
+        post = {"id": 1, "md5": "a", "rating": "g", "score": 10, "file_url": "http://x/a.jpg",
+                "tag_string": "1girl solo furina_(genshin_impact) genshin_impact",
+                "tag_string_copyright": "genshin_impact", "tag_string_character": "furina_(genshin_impact)"}
+        rej = {}
+        self.assertFalse(bot.post_is_acceptable(cfg, hist, set(), post, required_series=["genshin_impact"], rej=rej))
+        cfg.exclude = set()
+        self.assertTrue(bot.post_is_acceptable(cfg, hist, set(), dict(post, id=2, md5="b"), required_series=["genshin_impact"]))

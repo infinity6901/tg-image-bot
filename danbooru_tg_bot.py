@@ -10247,11 +10247,12 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                             f"• <b>Exclude:</b> <code>{html.escape(exc_s)}</code>\n\n"
                             "Update live:\n"
                             "• <code>/filter require+ highres</code> · <code>/filter require- solo</code>\n"
-                            "• <code>/filter exclude+ comic</code> · <code>/filter exclude- 4koma</code>"
+                            "• <code>/filter exclude+ comic</code> · <code>/filter exclude- 4koma</code>\n"
+                            "Ban a character even inside a focused series: <code>/filter exclude+ #furina_(genshin_impact)</code> (any tag works, <code>#</code> optional, several at once with spaces or commas)"
                         )
                     elif len(args) >= 2 and args[0].lower() in ("require+", "require-", "exclude+", "exclude-"):
                         op = args[0].lower()
-                        toks = [_norm_tag(t) for t in re.split(r"[,;\s]+", " ".join(args[1:])) if t.strip()]
+                        toks = [_norm_tag(t.strip().lstrip("#")) for t in re.split(r"[,;\s]+", " ".join(args[1:])) if t.strip().lstrip("#")]
                         is_req = op.startswith("require")
                         cur_set = set(cfg.require if is_req else cfg.exclude)
                         if op.endswith("+"):
