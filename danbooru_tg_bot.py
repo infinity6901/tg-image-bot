@@ -6134,29 +6134,85 @@ def format_official_birthday_caption(cfg: Config, char_name: str, quote: str) ->
     return f"{header}\n\n<blockquote>{html.escape(q)}</blockquote>"
 
 
-def _download_hoyolab_image(url: str, dest: Path, max_bytes: int = 10 * 1024 * 1024) -> None:
-    """Download an official HoYoLAB CDN image (strips resize/webp query params for full quality)."""
-    clean_url = url.split("?", 1)[0] if "x-oss-process=" in url else url
-    req = urllib.request.Request(clean_url, headers={"User-Agent": HOYOLAB_UA, "Referer": "https://www.hoyolab.com/"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        total = 0
-        with open(dest, "wb") as f:
+def _image_dimensions(path: Path) -> Tuple[int, int]:
+    """Return (width, height) for PNG/JPEG using stdlib only, or (0, 0) if unknown."""
+    import struct
+    with open(path, "rb") as f:
+        head = f.read(24)
+        if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n":
+            return struct.unpack(">II", head[16:24])
+        if head[:2] == b"\xff\xd8":
+            f.seek(2)
             while True:
-                chunk = r.read(65536)
-                if not chunk:
+                b = f.read(1)
+                if not b:
                     break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise TooBig(f">{max_bytes / 1048576:.0f} MB")
-                f.write(chunk)
-    with open(dest, "rb") as f:
-        head = f.read(12)
-    ok = head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n" or \
-        (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
-    if not ok:
-        dest.unlink(missing_ok=True)
-        raise IOError("HoYoLAB image response is not JPEG/PNG/WEBP")
+                if b != b"\xff":
+                    continue
+                while b == b"\xff":
+                    b = f.read(1)
+                if not b:
+                    break
+                marker = b[0]
+                if marker in (0x00, 0x01, 0xD8, 0xD9) or (0xD0 <= marker <= 0xD7):
+                    continue
+                seg_len_b = f.read(2)
+                if len(seg_len_b) < 2:
+                    break
+                seg_len = struct.unpack(">H", seg_len_b)[0]
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    sof = f.read(5)
+                    if len(sof) == 5:
+                        h, w = struct.unpack(">HH", sof[1:5])
+                        return w, h
+                    break
+                if seg_len < 2:
+                    break
+                f.seek(seg_len - 2, 1)
+    return 0, 0
 
+
+def _download_hoyolab_image(url: str, dest: Path, max_bytes: int = 10 * 1024 * 1024) -> None:
+    """Download an official HoYoLAB CDN image; auto-fallback to CDN-resized JPEG if it violates Telegram sendPhoto limits."""
+    base_url = url.split("?", 1)[0]
+    oss_resized = f"{base_url}?x-oss-process=image/resize,l_2560,m_lfit/format,jpg/quality,q_92"
+    candidates = [base_url, oss_resized]
+    if url != base_url and url != oss_resized:
+        candidates.append(url)
+
+    last_err: Optional[Exception] = None
+    for idx, cand_url in enumerate(candidates):
+        try:
+            req = urllib.request.Request(
+                cand_url,
+                headers={"User-Agent": HOYOLAB_UA, "Referer": "https://www.hoyolab.com/"},
+            )
+            with urllib.request.urlopen(req, timeout=60) as r:
+                total = 0
+                with open(dest, "wb") as f:
+                    while True:
+                        chunk = r.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise TooBig(f">{max_bytes / 1048576:.0f} MB")
+                        f.write(chunk)
+            with open(dest, "rb") as f:
+                head = f.read(12)
+            is_jpeg_or_png = head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n"
+            if not is_jpeg_or_png:
+                raise IOError("not JPEG/PNG (likely WebP)")
+            w, h = _image_dimensions(dest)
+            if w and h and ((w + h) > 10000 or max(w / h, h / w) > 19.5):
+                raise IOError(f"dimensions {w}x{h} exceed Telegram photo limit")
+            return
+        except Exception as exc:
+            last_err = exc
+            dest.unlink(missing_ok=True)
+            if idx == 0:
+                log(f"[INFO] HoYoLAB original rejected ({exc}); retrying CDN-resized JPEG")
+    raise IOError(f"HoYoLAB image download failed: {last_err}")
 
 def run_hoyolab_official(cfg: Config, state: State, dry_run: bool = False) -> int:
     """Check Genshin Impact Official on HoYoLAB and post any new birthday art or calendar wallpapers."""
